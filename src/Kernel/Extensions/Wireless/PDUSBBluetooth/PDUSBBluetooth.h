@@ -47,6 +47,8 @@ public:
     bool enter(void);
     void leave(void);
     IOReturn send(UInt8 type, const UInt8 *b, UInt32 n);
+    IOReturn sendBulkCommand(const UInt8 *b, UInt32 n);
+    void setBulkEvents(bool on);
     void info(struct pdbt_info *in);
     IOMemoryDescriptor *queueMemory(void);
     void setQueuePort(mach_port_t port);
@@ -87,7 +89,8 @@ private:
     UInt32 packetLength(const Stream *s) const;
     void queuePacket(Stream *s);
     IOReturn control(UInt8 type, UInt8 req, UInt16 value, UInt16 index, void *data, UInt16 len, UInt32 timeout, UInt32 *done);
-    IOReturn bulkOut(const void *data, UInt32 len, UInt32 timeout);
+    IOReturn bulkOut(const void *data, UInt32 len, UInt32 timeout, bool zlp = true);
+    void setBulkEventsLocked(bool on);
 
     IOUSBInterface *fInterface;
     IOUSBDevice *fDevice;
@@ -104,6 +107,7 @@ private:
     PDBluetoothQueue *fQueue;
     PDUSBBluetoothUserClient *fClient;
     UInt32 fDropped;
+    bool fBulkEvents;       // bulk-in carries HCI events instead of ACL (bootloader firmware download)
     bool fOverflowed;       // PDBT_H4_OVERFLOW is queued, nothing goes in until the client opens again
     int fUsers;             // method calls inside, stop() waits for them
     UInt32 fReadsOut;       // reads handed to a pipe and not completed yet; under fLock, shutdown() waits for 0
@@ -128,6 +132,8 @@ public:
 private:
     static IOReturn sSendCommand(PDUSBBluetoothUserClient *self, void *, IOExternalMethodArguments *a);
     static IOReturn sSendACL(PDUSBBluetoothUserClient *self, void *, IOExternalMethodArguments *a);
+    static IOReturn sSendBulkCommand(PDUSBBluetoothUserClient *self, void *, IOExternalMethodArguments *a);
+    static IOReturn sSetBulkEvents(PDUSBBluetoothUserClient *self, void *, IOExternalMethodArguments *a);
     IOReturn sendPacket(UInt8 type, IOExternalMethodArguments *a);
     static IOReturn sInfo(PDUSBBluetoothUserClient *self, void *, IOExternalMethodArguments *a);
     static const IOExternalMethodDispatch sMethods[kPDBTMethodCount];

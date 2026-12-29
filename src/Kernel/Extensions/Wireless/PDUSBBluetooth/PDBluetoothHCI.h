@@ -32,9 +32,11 @@
 #define PDBT_MAX_PACKET 4096
 
 enum {
-	kPDBTMethodSendCommand, // struct in: one command
-	kPDBTMethodSendACL,     // struct in: one ACL data packet
-	kPDBTMethodInfo,        // struct out: struct pdbt_info
+	kPDBTMethodSendCommand,     // struct in: one command on the control endpoint
+	kPDBTMethodSendACL,         // struct in: one ACL data packet on bulk out
+	kPDBTMethodInfo,            // struct out: struct pdbt_info
+	kPDBTMethodSendBulkCommand, // struct in: one HCI command on bulk out (bootloader firmware transfer)
+	kPDBTMethodSetBulkEvents,   // scalar in: 1 to frame bulk-in packets as HCI events, 0 for ACL data
 	kPDBTMethodCount
 };
 

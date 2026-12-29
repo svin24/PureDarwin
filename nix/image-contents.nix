@@ -1407,7 +1407,7 @@ let
         extraPackages = lib.unique (lib.attrValues waylandOnlyExtraPackageSet
           ++ map (p: if p == pd.neuswc then pd.neuswcXwayland else p) waylandDesktopPackages
           ++ gpuDefaultPackages ++ [ pdkextFiles pd.ladybird-app pd.sdl2 pd.ffmpeg ]
-          ++ [ rtw89FirmwareBuild rtw88FirmwareBuild rtwnFirmwareBuild iwnFirmwareBuild runFirmwareBuild qwxFirmwareBuild ]);
+          ++ [ rtw89FirmwareBuild rtw88FirmwareBuild rtwnFirmwareBuild iwnFirmwareBuild runFirmwareBuild qwxFirmwareBuild ibtFirmwareBuild ]);
         kc = kcGpuBuild;
         xnuLoader = xnuLoaderDefault;
         apfsprogs = pkgs.apfsprogs;
@@ -1638,6 +1638,33 @@ let
         [ "$(stat -c %s $fw/runfw)" = 8192 ] || { echo "runfw is not 8 KB" >&2; exit 1; }
         cp ${pkgs.linux-firmware.src}/LICENSES/LICENCE.ralink-firmware.txt $fw/LICENCE.runfw.txt
       '';
+      # intel usb bluetooth firmware (.sfi and .ddc) for pdbluetoothd from linux-firmware
+      ibtFirmwareBuild = pkgs.runCommand "puredarwin-ibt-firmware" (linuxFirmwareLicence [ "LICENCE.ibt_firmware" ]) ''
+        fw=$out/Library/Firmware/intel
+        mkdir -p $fw
+        src=${pkgs.linux-firmware}/lib/firmware/intel
+        for path in "$src"/ibt-*.sfi "$src"/ibt-*.ddc "$src"/ibt-*.sfi.zst "$src"/ibt-*.ddc.zst "$src"/ibt-*.sfi.xz "$src"/ibt-*.ddc.xz; do
+          [ -e "$path" ] || [ -L "$path" ] || continue
+          f=$(basename "$path")
+          case "$f" in
+            *-pci.*|*-iml.*) continue ;;
+          esac
+          if [ -L "$path" ]; then
+            target=$(readlink "$path")
+            target=''${target%.zst}; target=''${target%.xz}
+            name=''${f%.zst}; name=''${name%.xz}
+            ln -s "$target" "$fw/$name"
+          else
+            case "$f" in
+              *.zst) ${pkgs.zstd}/bin/zstd -dqf "$path" -o "$fw/''${f%.zst}" ;;
+              *.xz) ${pkgs.xz}/bin/xz -dc "$path" > "$fw/''${f%.xz}" ;;
+              *) cp "$path" "$fw/$f" ;;
+            esac
+          fi
+        done
+        cp ${pkgs.linux-firmware.src}/LICENSES/LICENCE.ibt_firmware $fw/LICENCE.ibt_firmware 2>/dev/null || \
+          cp ${pkgs.linux-firmware.src}/LICENCE.ibt_firmware $fw/LICENCE.ibt_firmware
+      '';
       # WCN6855 firmware for PDQwx from linux-firmware, under the names qwx(4) asks for
       qwxFirmwareBuild = pkgs.runCommand "puredarwin-qwx-firmware" (linuxFirmwareLicence [ "LICENSE.QualcommAtheros_ath10k" "ath11k/WCN6855/hw2.0/Notice.txt" ]) ''
         fw=$out/Library/Firmware/qwx
@@ -1722,6 +1749,7 @@ let
           iwnFirmwareBuild
           runFirmwareBuild
           qwxFirmwareBuild
+          ibtFirmwareBuild
           adrenoFirmwareBuild
           pd.localeData
           pd.corefoundation
@@ -1797,7 +1825,7 @@ let
       '';
       minimalPackages = [
         # wireless firmware, a machine without a cable has to get online to fetch anything else
-        rtw89FirmwareBuild rtw88FirmwareBuild rtwnFirmwareBuild iwnFirmwareBuild runFirmwareBuild qwxFirmwareBuild
+        rtw89FirmwareBuild rtw88FirmwareBuild rtwnFirmwareBuild iwnFirmwareBuild runFirmwareBuild qwxFirmwareBuild ibtFirmwareBuild
         # the frameworks the daemons load, and the ones command line programs link
         pd.corefoundation pd.icu pd.libcxxabiDylib pd.libcxxDylib pd.libobjc pd.foundation
         (pd."framework-compat".override { textSystem = true; })

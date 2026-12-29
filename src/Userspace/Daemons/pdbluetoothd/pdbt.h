@@ -26,6 +26,8 @@ void hci_dev_wait_gone(void);
 int hci_raw_send(uint8_t type, const void *pkt, size_t len);
 int hci_raw_recv(uint8_t *type, uint8_t *pkt, size_t cap, int timeout_ms);
 int hci_raw_cmd(uint16_t opcode, const void *params, uint8_t plen, uint8_t *rsp, size_t rspcap, int timeout_ms);
+int hci_raw_bulk_cmd(uint16_t opcode, const void *params, uint8_t plen, uint8_t *rsp, size_t rspcap, int timeout_ms);
+int hci_raw_set_bulk_events(bool enable);
 extern void (*hci_raw_event_hook)(const uint8_t *evt, int len);
 
 // vendor.c: firmware and setup before the host takes the controller

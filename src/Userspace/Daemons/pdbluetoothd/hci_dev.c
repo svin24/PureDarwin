@@ -237,13 +237,12 @@ fail:
 
 // ---- raw use before the host runs: vendor setup and firmware loading ----
 
-int
-hci_raw_send(uint8_t type, const void *pkt, size_t len)
+static int
+raw_send_method(uint32_t method, const void *pkt, size_t len, bool trace_cmd)
 {
-	uint32_t method = type == PDBT_H4_CMD ? kPDBTMethodSendCommand : kPDBTMethodSendACL;
-	bool trace = pd_npl_trace && type == PDBT_H4_CMD && len >= 3;
+	bool trace = pd_npl_trace && trace_cmd && len >= 3;
 
-	if ((type != PDBT_H4_CMD && type != PDBT_H4_ACL) || len >= PDBT_MAX_PACKET)
+	if (len >= PDBT_MAX_PACKET)
 		return -EINVAL;
 	pthread_mutex_lock(&tx_lock);
 	ble_npl_time_t at = trace ? ble_npl_time_get() : 0;
@@ -253,6 +252,23 @@ hci_raw_send(uint8_t type, const void *pkt, size_t len)
 	if (trace)
 		trace_command(pkt, len, at, rc);
 	return rc;
+}
+
+int
+hci_raw_send(uint8_t type, const void *pkt, size_t len)
+{
+	if (type != PDBT_H4_CMD && type != PDBT_H4_ACL)
+		return -EINVAL;
+	uint32_t method = type == PDBT_H4_CMD ? kPDBTMethodSendCommand : kPDBTMethodSendACL;
+	return raw_send_method(method, pkt, len, type == PDBT_H4_CMD);
+}
+
+int
+hci_raw_set_bulk_events(bool enable)
+{
+	uint64_t on = enable ? 1 : 0;
+	IOReturn r = IOConnectCallScalarMethod(hci_connect, kPDBTMethodSetBulkEvents, &on, 1, NULL, NULL);
+	return ioreturn_errno(r);
 }
 
 // waits until the queue has an entry; timeout_ms < 0: for good
@@ -334,8 +350,8 @@ hci_raw_recv(uint8_t *type, uint8_t *pkt, size_t cap, int timeout_ms)
 }
 
 // a command and its Command Complete (or Command Status) event; the return parameters go to rsp
-int
-hci_raw_cmd(uint16_t opcode, const void *params, uint8_t plen, uint8_t *rsp, size_t rspcap, int timeout_ms)
+static int
+raw_cmd(uint32_t method, uint16_t opcode, const void *params, uint8_t plen, uint8_t *rsp, size_t rspcap, int timeout_ms)
 {
 	uint8_t c[3 + 255];
 
@@ -344,7 +360,7 @@ hci_raw_cmd(uint16_t opcode, const void *params, uint8_t plen, uint8_t *rsp, siz
 	c[2] = plen;
 	if (plen != 0)
 		memcpy(c + 3, params, plen);
-	int r = hci_raw_send(PDBT_H4_CMD, c, 3 + (size_t)plen);
+	int r = raw_send_method(method, c, 3 + (size_t)plen, true);
 	if (r != 0)
 		return r;
 	for (int i = 0; i < 64; i++) {
@@ -367,6 +383,18 @@ hci_raw_cmd(uint16_t opcode, const void *params, uint8_t plen, uint8_t *rsp, siz
 			hci_raw_event_hook(e, n);
 	}
 	return -ETIMEDOUT;
+}
+
+int
+hci_raw_cmd(uint16_t opcode, const void *params, uint8_t plen, uint8_t *rsp, size_t rspcap, int timeout_ms)
+{
+	return raw_cmd(kPDBTMethodSendCommand, opcode, params, plen, rsp, rspcap, timeout_ms);
+}
+
+int
+hci_raw_bulk_cmd(uint16_t opcode, const void *params, uint8_t plen, uint8_t *rsp, size_t rspcap, int timeout_ms)
+{
+	return raw_cmd(kPDBTMethodSendBulkCommand, opcode, params, plen, rsp, rspcap, timeout_ms);
 }
 
 void (*hci_raw_event_hook)(const uint8_t *evt, int len);

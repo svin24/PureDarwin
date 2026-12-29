@@ -532,7 +532,7 @@ PDUSBBluetooth::openClient(PDUSBBluetoothUserClient *client)
         fDropped = 0;
         fOverflowed = false;
         fEvtStream.len = fEvtStream.skip = 0;
-        fAclStream.len = fAclStream.skip = 0;
+        setBulkEventsLocked(false);
         q = NULL;
     }
     IOLockUnlock(fLock);
@@ -549,6 +549,7 @@ PDUSBBluetooth::closeClient(PDUSBBluetoothUserClient *client)
         fClient = NULL;
         q = fQueue;
         fQueue = NULL;
+        setBulkEventsLocked(false);
     }
     IOLockUnlock(fLock);
     OSSafeReleaseNULL(q);
@@ -605,8 +606,29 @@ PDUSBBluetooth::control(UInt8 type, UInt8 req, UInt16 value, UInt16 index, void 
     return ret;
 }
 
+void
+PDUSBBluetooth::setBulkEventsLocked(bool on)
+{
+    fBulkEvents = on;
+    fAclStream.len = 0;
+    fAclStream.skip = 0;
+    fAclStream.type = on ? PDBT_H4_EVT : PDBT_H4_ACL;
+    fAclStream.header = on ? 2 : 4;
+    fAclStream.cap = on ? kEvtCap : (PDBT_MAX_PACKET - 1);
+    fAclStream.mem[0] = fAclStream.type;
+}
+
+void
+PDUSBBluetooth::setBulkEvents(bool on)
+{
+    IOLockLock(fLock);
+    if (fBulkEvents != on)
+        setBulkEventsLocked(on);
+    IOLockUnlock(fLock);
+}
+
 IOReturn
-PDUSBBluetooth::bulkOut(const void *data, UInt32 len, UInt32 timeout)
+PDUSBBluetooth::bulkOut(const void *data, UInt32 len, UInt32 timeout, bool zlp)
 {
     if (data != fTxMem->getBytesNoCopy())
         memmove(fTxMem->getBytesNoCopy(), data, len);
@@ -614,10 +636,21 @@ PDUSBBluetooth::bulkOut(const void *data, UInt32 len, UInt32 timeout)
     IOReturn r = fBulkOut->Write(fTxMem, timeout, timeout, len);
     // a packet that is whole USB packets ends with a zero length one, so the controller sees its end
     UInt16 packet = fBulkOut->GetEndpointDescriptor()->wMaxPacketSize & 0x7ff;
-    if (r == kIOReturnSuccess && packet != 0 && len % packet == 0)
+    if (r == kIOReturnSuccess && zlp && packet != 0 && len % packet == 0)
         r = fBulkOut->Write(fTxMem, timeout, timeout, (IOByteCount)0);
     if (r == kIOUSBPipeStalled)
         fBulkOut->ClearPipeStall(true);
+    return r;
+}
+
+IOReturn
+PDUSBBluetooth::sendBulkCommand(const UInt8 *b, UInt32 n)
+{
+    if (n >= PDBT_MAX_PACKET || n < 3 || n != 3 + (UInt32)b[2])
+        return kIOReturnBadArgument;
+    IOLockLock(fWriteLock);
+    IOReturn r = bulkOut(b, n, kTimeoutMs, false);
+    IOLockUnlock(fWriteLock);
     return r;
 }
 
@@ -650,6 +683,10 @@ const IOExternalMethodDispatch PDUSBBluetoothUserClient::sMethods[kPDBTMethodCou
     { (IOExternalMethodAction)&PDUSBBluetoothUserClient::sSendACL, 0, kIOUCVariableStructureSize, 0, 0 },
     // kPDBTMethodInfo
     { (IOExternalMethodAction)&PDUSBBluetoothUserClient::sInfo, 0, 0, 0, sizeof(struct pdbt_info) },
+    // kPDBTMethodSendBulkCommand
+    { (IOExternalMethodAction)&PDUSBBluetoothUserClient::sSendBulkCommand, 0, kIOUCVariableStructureSize, 0, 0 },
+    // kPDBTMethodSetBulkEvents
+    { (IOExternalMethodAction)&PDUSBBluetoothUserClient::sSetBulkEvents, 1, 0, 0, 0 },
 };
 
 enum { kUCBufSize = PDBT_MAX_PACKET };
@@ -829,6 +866,21 @@ IOReturn
 PDUSBBluetoothUserClient::sSendACL(PDUSBBluetoothUserClient *self, void *, IOExternalMethodArguments *a)
 {
     return self->sendPacket(PDBT_H4_ACL, a);
+}
+
+IOReturn
+PDUSBBluetoothUserClient::sSendBulkCommand(PDUSBBluetoothUserClient *self, void *, IOExternalMethodArguments *a)
+{
+    UInt32 n;
+    IOReturn r = self->input(a, self->fBuf, PDBT_MAX_PACKET - 1, &n);
+    return r == kIOReturnSuccess ? self->fOwner->sendBulkCommand(self->fBuf, n) : r;
+}
+
+IOReturn
+PDUSBBluetoothUserClient::sSetBulkEvents(PDUSBBluetoothUserClient *self, void *, IOExternalMethodArguments *a)
+{
+    self->fOwner->setBulkEvents(a->scalarInput[0] != 0);
+    return kIOReturnSuccess;
 }
 
 IOReturn
