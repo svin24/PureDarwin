@@ -1332,6 +1332,77 @@ static unsigned call_align(LLVMValueRef call, unsigned arg) {
   return at ? (unsigned)LLVMGetEnumAttributeValue(at) : 1;
 }
 
+// llvm.is.fpclass.*(val, mask): 10-bit LLVM FPClassTest mask
+// bits: 0 sNaN, 1 qNaN, 2 -Inf, 3 -norm, 4 -sub, 5 -0, 6 +0, 7 +sub, 8 +norm, 9 +Inf
+static uint32_t fpclass_intrinsic(struct a2s *a, LLVMValueRef in) {
+  LLVMValueRef xv = LLVMGetOperand(in, 0), mv = LLVMGetOperand(in, 1);
+  LLVMTypeRef t = LLVMTypeOf(xv);
+  uint32_t mask = (uint32_t)LLVMConstIntGetZExtValue(mv) & 0x3ffu;
+  uint32_t x = a2s_value(a, xv);
+  unsigned n = a2s_lanes(t);
+  uint32_t bt = spv_t_vec(&a->s, spv_t_bool(&a->s), n);
+  uint32_t ft = a2s_type(a, t);
+
+  if (mask == 0)
+    return bconst(a, t, 0);
+  if (mask == 0x3ffu)
+    return bconst(a, t, 1);
+  if (mask == 0x003u)
+    return a2s_op1(a, SpvOpIsNan, bt, x);
+  if (mask == 0x204u)
+    return a2s_op1(a, SpvOpIsInf, bt, x);
+  if (mask == 0x207u)
+    return a2s_op2(a, SpvOpLogicalOr, bt, a2s_op1(a, SpvOpIsNan, bt, x), a2s_op1(a, SpvOpIsInf, bt, x));
+  if (mask == 0x1f8u) {
+    uint32_t bad = a2s_op2(a, SpvOpLogicalOr, bt, a2s_op1(a, SpvOpIsNan, bt, x), a2s_op1(a, SpvOpIsInf, bt, x));
+    return a2s_op1(a, SpvOpLogicalNot, bt, bad);
+  }
+
+  uint32_t f32t = spv_t_vec(&a->s, spv_t_float(&a->s), n);
+  uint32_t u32t = spv_t_vec(&a->s, spv_t_uint(&a->s), n);
+  uint32_t xf = ft == f32t ? x : a2s_op1(a, SpvOpFConvert, f32t, x);
+  uint32_t bits = a2s_op1(a, SpvOpBitcast, u32t, xf);
+  uint32_t c0 = spv_c_u32(&a->s, 0), c31 = spv_c_u32(&a->s, 31), c23 = spv_c_u32(&a->s, 23);
+  uint32_t cff = spv_c_u32(&a->s, 0xffu), cfrac = spv_c_u32(&a->s, 0x7fffffu);
+  if (n > 1) {
+    uint32_t p[4];
+    for (unsigned i = 0; i < n; i++) p[i] = c0;
+    c0 = spv_c_comp(&a->s, u32t, p, n);
+    for (unsigned i = 0; i < n; i++) p[i] = c31;
+    c31 = spv_c_comp(&a->s, u32t, p, n);
+    for (unsigned i = 0; i < n; i++) p[i] = c23;
+    c23 = spv_c_comp(&a->s, u32t, p, n);
+    for (unsigned i = 0; i < n; i++) p[i] = cff;
+    cff = spv_c_comp(&a->s, u32t, p, n);
+    for (unsigned i = 0; i < n; i++) p[i] = cfrac;
+    cfrac = spv_c_comp(&a->s, u32t, p, n);
+  }
+  uint32_t neg = a2s_op2(a, SpvOpINotEqual, bt, a2s_op2(a, SpvOpShiftRightLogical, u32t, bits, c31), c0);
+  uint32_t pos = a2s_op1(a, SpvOpLogicalNot, bt, neg);
+  uint32_t exp = a2s_op2(a, SpvOpBitwiseAnd, u32t, a2s_op2(a, SpvOpShiftRightLogical, u32t, bits, c23), cff);
+  uint32_t frac = a2s_op2(a, SpvOpBitwiseAnd, u32t, bits, cfrac);
+  uint32_t exp0 = a2s_op2(a, SpvOpIEqual, bt, exp, c0);
+  uint32_t expff = a2s_op2(a, SpvOpIEqual, bt, exp, cff);
+  uint32_t frac0 = a2s_op2(a, SpvOpIEqual, bt, frac, c0);
+  uint32_t fracnz = a2s_op1(a, SpvOpLogicalNot, bt, frac0);
+  uint32_t res = 0;
+#define ADD_CLASS(cond) res = res ? a2s_op2(a, SpvOpLogicalOr, bt, res, (cond)) : (cond)
+  if (mask & 0x003u) ADD_CLASS(a2s_op1(a, SpvOpIsNan, bt, x));
+  if (mask & 0x004u) ADD_CLASS(a2s_op2(a, SpvOpLogicalAnd, bt, neg, a2s_op1(a, SpvOpIsInf, bt, x)));
+  if (mask & 0x200u) ADD_CLASS(a2s_op2(a, SpvOpLogicalAnd, bt, pos, a2s_op1(a, SpvOpIsInf, bt, x)));
+  if (mask & 0x020u) ADD_CLASS(a2s_op2(a, SpvOpLogicalAnd, bt, neg, a2s_op2(a, SpvOpLogicalAnd, bt, exp0, frac0)));
+  if (mask & 0x040u) ADD_CLASS(a2s_op2(a, SpvOpLogicalAnd, bt, pos, a2s_op2(a, SpvOpLogicalAnd, bt, exp0, frac0)));
+  if (mask & 0x010u) ADD_CLASS(a2s_op2(a, SpvOpLogicalAnd, bt, neg, a2s_op2(a, SpvOpLogicalAnd, bt, exp0, fracnz)));
+  if (mask & 0x080u) ADD_CLASS(a2s_op2(a, SpvOpLogicalAnd, bt, pos, a2s_op2(a, SpvOpLogicalAnd, bt, exp0, fracnz)));
+  if (mask & 0x108u) {
+    uint32_t norm = a2s_op1(a, SpvOpLogicalNot, bt, a2s_op2(a, SpvOpLogicalOr, bt, exp0, expff));
+    if (mask & 0x008u) ADD_CLASS(a2s_op2(a, SpvOpLogicalAnd, bt, neg, norm));
+    if (mask & 0x100u) ADD_CLASS(a2s_op2(a, SpvOpLogicalAnd, bt, pos, norm));
+  }
+#undef ADD_CLASS
+  return res ? res : bconst(a, t, 0);
+}
+
 // llvm.memcpy, llvm.memmove and llvm.memset of a constant size: words where both sides are known to be word
 // aligned, else bytes, as a load only reads the one word its address is in.
 // A memmove reads all of its source before the first write
@@ -1549,6 +1620,10 @@ void a2s_inst(struct a2s *a, LLVMValueRef in) {
     }
     if (!strncmp(nm, "llvm.memcpy.", 12) || !strncmp(nm, "llvm.memmove.", 13) || !strncmp(nm, "llvm.memset.", 12)) {
       mem_intrinsic(a, in, nm);
+      return;
+    }
+    if (!strncmp(nm, "llvm.is.fpclass.", 16)) {
+      a2s_set(a, in, fpclass_intrinsic(a, in));
       return;
     }
     if (a2s_air_call(a, in, nm))
