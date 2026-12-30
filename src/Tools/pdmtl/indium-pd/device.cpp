@@ -231,6 +231,8 @@ namespace IndiumPD {
 		{ Indium::PixelFormat::RG32Sint, 53, 8 },        { Indium::PixelFormat::RGBA32Sint, 54, 16 },
 		// ASTC 4x4: bytes per 4x4 block, as the BC formats (airjitd/texture.h 55-56)
 		{ Indium::PixelFormat::ASTC_4x4_LDR, 55, 16 },   { Indium::PixelFormat::ASTC_4x4_sRGB, 56, 16 },
+		// packed unsigned float HDR colour format (airjitd/texture.h 57)
+		{ Indium::PixelFormat::RG11B10Float, 57, 4 },
 	};
 
 	int pdFormat(Indium::PixelFormat format) {

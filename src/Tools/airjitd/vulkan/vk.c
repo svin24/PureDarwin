@@ -1384,6 +1384,8 @@ static const struct {
   { VK_FORMAT_R32G32_SINT, 8, 'i' },          { VK_FORMAT_R32G32B32A32_SINT, 16, 'i' },
   // ASTC 4x4 (texture.h 55-56), block compressed as the BC formats: what MoltenVK offers on an Apple family GPU
   { VK_FORMAT_ASTC_4x4_UNORM_BLOCK, 16, 'c' }, { VK_FORMAT_ASTC_4x4_SRGB_BLOCK, 16, 'c' },
+  // RG11B10Float (texture.h 57)
+  { VK_FORMAT_B10G11R11_UFLOAT_PACK32, 4, 'h' },
 };
 // fmts[] entry of R8G8B8A8_UNORM
 #define FMT_RGBA8 4

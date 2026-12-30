@@ -42,7 +42,7 @@ unsigned tex_bpp(unsigned fmt) {
     [PD_FMT_R8UI] = 1,      [PD_FMT_RG8UI] = 2,     [PD_FMT_RGBA32UI] = 16, [PD_FMT_R8I] = 1,
     [PD_FMT_RG8I] = 2,      [PD_FMT_RGBA8I] = 4,    [PD_FMT_R16I] = 2,     [PD_FMT_RG16I] = 4,
     [PD_FMT_RGBA16I] = 8,   [PD_FMT_R32I] = 4,      [PD_FMT_RG32I] = 8,    [PD_FMT_RGBA32I] = 16,
-    [PD_FMT_ASTC_4X4] = 16, [PD_FMT_ASTC_4X4_SRGB] = 16,
+    [PD_FMT_ASTC_4X4] = 16, [PD_FMT_ASTC_4X4_SRGB] = 16, [PD_FMT_RG11B10F] = 4,
   };
 
   return fmt < PD_FMT_COUNT ? bpp[fmt] : 4;
@@ -130,6 +130,29 @@ static void store_1010102(uint8_t *px, int bgr, const float in[4]) {
   float r = bgr ? in[2] : in[0], b = bgr ? in[0] : in[2];
   uint32_t v = to_uint(pd_clamp(r, 0, 1) * 1023, 1023) | to_uint(pd_clamp(in[1], 0, 1) * 1023, 1023) << 10 |
                to_uint(pd_clamp(b, 0, 1) * 1023, 1023) << 20 | to_uint(pd_clamp(in[3], 0, 1) * 3, 3) << 30;
+
+  memcpy(px, &v, 4);
+}
+
+static void load_111110f(const uint8_t *px, float out[4]) {
+  uint32_t v;
+
+  memcpy(&v, px, 4);
+  out[0] = half_to_float((uint16_t)((v & 0x7ffu) << 4));
+  out[1] = half_to_float((uint16_t)(((v >> 11) & 0x7ffu) << 4));
+  out[2] = half_to_float((uint16_t)(((v >> 22) & 0x3ffu) << 5));
+  out[3] = 1.0f;
+}
+
+static uint32_t float_to_ufloat(float f, unsigned shift, uint32_t mask) {
+  if (!(f > 0.0f))
+    return 0;
+  return (float_to_half(f) >> shift) & mask;
+}
+
+static void store_111110f(uint8_t *px, const float in[4]) {
+  uint32_t v = float_to_ufloat(in[0], 4, 0x7ffu) | (float_to_ufloat(in[1], 4, 0x7ffu) << 11) |
+               (float_to_ufloat(in[2], 5, 0x3ffu) << 22);
 
   memcpy(px, &v, 4);
 }
@@ -255,6 +278,9 @@ void pd_texel_load(unsigned fmt, const uint8_t *px, float out[4]) {
   case PD_FMT_BGR10A2:
     load_1010102(px, fmt == PD_FMT_BGR10A2, out);
     break;
+  case PD_FMT_RG11B10F:
+    load_111110f(px, out);
+    break;
   case PD_FMT_R16:
     load_lanes(px, 1, 2, 65535, out);
     break;
@@ -377,6 +403,9 @@ void pd_texel_store(unsigned fmt, uint8_t *px, const float in[4]) {
   case PD_FMT_RGB10A2:
   case PD_FMT_BGR10A2:
     store_1010102(px, fmt == PD_FMT_BGR10A2, in);
+    break;
+  case PD_FMT_RG11B10F:
+    store_111110f(px, in);
     break;
   case PD_FMT_R16:
     store_lanes(px, 1, 2, 65535, in);
