@@ -159,8 +159,29 @@ static void draw_binding_cache_reset(void) {
   bound_vpc_valid = 0;
   bound_fpc_valid = 0;
 }
-// a render pass is open in the batch: a job that declines must close it
+// a render pass is open in the batch: consecutive draws to the same framebuffer stay inside it,
+// and any transfer, compute, flush or incompatible draw closes it first
 static int in_pass;
+static VkRenderPass pass_rp;
+static VkFramebuffer pass_fb;
+static uint32_t pass_w, pass_h;
+static unsigned pass_nviews, pass_nimgs;
+static VkImageView pass_views[PD_DRAW_RTS + 1];
+static VkImage pass_imgs[PD_DRAW_RTS + 1];
+
+static void pass_reset(void) {
+  in_pass = 0;
+  pass_rp = VK_NULL_HANDLE, pass_fb = VK_NULL_HANDLE;
+  pass_w = pass_h = pass_nviews = pass_nimgs = 0;
+}
+
+static int img_in_pass(VkImage im) {
+  for (unsigned i = 0; i < pass_nimgs; i++) {
+    if (pass_imgs[i] == im)
+      return 1;
+  }
+  return 0;
+}
 // a readback runs on its own command buffer and waits, outside the batch
 static int direct;
 // per-job mode records a job's uploads, work and readback copies into one command buffer, submitted once
@@ -1832,13 +1853,26 @@ struct img {
 };
 
 
+static void draw_barrier(VkCommandBuffer cb);
+
+static void end_pass(void) {
+  if (!in_pass || !batch)
+    return;
+  vkCmdEndRenderPass(batch);
+  pass_reset();
+  draw_barrier(batch);
+}
+
 static VkCommandBuffer begin(void) {
   VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
   VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
   VkCommandBuffer cb;
 
-  if (resident_mode && batch && !direct)
+  if (resident_mode && batch && !direct) {
+    if (in_pass)
+      end_pass();
     return batch;
+  }
   if (!resident_mode && jcb)
     return jcb;
   ai.commandPool = pool, ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, ai.commandBufferCount = 1;
@@ -3490,7 +3524,8 @@ static void restart_point(void) {
       vkCmdEndRenderPass(batch);
     vkEndCommandBuffer(batch);
     vkFreeCommandBuffers(dev, pool, 1, &batch);
-    batch = 0, in_pass = 0;
+    batch = 0;
+    pass_reset();
   }
   _longjmp(job_fail, 2);
 }
@@ -3569,7 +3604,8 @@ static void flush_impl(int wait, const char *why) {
     watch_before_submit();
     if (vkQueueSubmit(queue, 1, &si, batch_fence) != VK_SUCCESS)
       logmsg("AIRJITD: vulkan batch submit failed");
-    batch = 0, batch_jobs = 0, batch_inflight = 1, in_pass = 0;
+    batch = 0, batch_jobs = 0, batch_inflight = 1;
+    pass_reset();
     cur_arena ^= 1;
     pd_vk_last.submits++;
   }
@@ -6447,7 +6483,7 @@ static int run_job(int (*fn)(void *, uint8_t *, uint32_t), void *r, uint8_t *bas
     if (resident_mode) {
       if (in_pass && batch)
         vkCmdEndRenderPass(batch);
-      in_pass = 0;
+      pass_reset();
     } else {
       if (jcb)
         vkFreeCommandBuffers(dev, pool, 1, &jcb);
@@ -6465,10 +6501,10 @@ static int run_job(int (*fn)(void *, uint8_t *, uint32_t), void *r, uint8_t *bas
       trim_blocks(map_budget / 4);
     }
     // a batch whose arena is filling up runs now; cap batch size and staging so Venus never stalls on a giant CS or exhausts hostmem
-    if (arena.nbuf > ARENA_BUFS - 64 || arena.nmem > ARENA_BUFS || arena.nview > ARENA_VIEWS - 32 || arena.nbview > ARENA_VIEWS - 32 || arena.npool > ARENA_POOLS - 4 || arena.nimg > 48 ||
-        vis_queries[cur_arena].n == VIS_QUERIES)
+    if (arena.nbuf > ARENA_BUFS - 64 || arena.nmem > ARENA_BUFS || arena.nview > ARENA_VIEWS - 32 || arena.nbview > ARENA_VIEWS - 32 ||
+        arena.npool > ARENA_POOLS - 4 || arena.nfb > ARENA_POOLS - 4 || arena.nimg > 48 || vis_queries[cur_arena].n == VIS_QUERIES)
       pd_vk_flush(1);
-    else if (batch && (batch_jobs >= 32 || sblocks[cur_arena][0][1].used > 0 || sblocks[cur_arena][2][1].used > 0))
+    else if (batch && (batch_jobs >= (gpu_remote ? 32u : 256u) || sblocks[cur_arena][0][1].used > 0 || sblocks[cur_arena][2][1].used > 0))
       pd_vk_flush(0);
   again:
     in_job = 1, restart_pending = 0, job_mark = arena_mark(), job_use_mark = use_clock;
@@ -6685,40 +6721,69 @@ static struct pipe *draw_pipe(struct PDDrawRequest *q, const struct PDDrawExt *x
   }
 
   {
-    VkAttachmentDescription ad[PD_DRAW_RTS + 1];
-    VkAttachmentReference cref[PD_DRAW_RTS], iref[PD_DRAW_RTS], zref;
-    VkSubpassDescription sd = { 0 };
-    VkRenderPassCreateInfo rpi = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+    static struct {
+      uint32_t natt, imask;
+      VkFormat cf[PD_DRAW_RTS], zf;
+      VkRenderPass rp;
+    } rpcache[128];
+    static unsigned nrpcache;
+    VkFormat cf[PD_DRAW_RTS] = { 0 }, zf = zimg ? zimg->f : VK_FORMAT_UNDEFINED;
+    uint32_t imask = 0;
 
     for (k = 0; k < natt; k++) {
-      map[k] = atts[k] ? n : VK_ATTACHMENT_UNUSED;
-      if (!atts[k])
-        continue;
-      memset(&ad[n], 0, sizeof(ad[n]));
-      ad[n].format = atts[k]->f, ad[n].samples = VK_SAMPLE_COUNT_1_BIT, ad[n].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-      ad[n].storeOp = VK_ATTACHMENT_STORE_OP_STORE, ad[n].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-      ad[n].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-      ad[n].initialLayout = ad[n].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-      n++;
+      if (atts[k])
+        cf[k] = atts[k]->f;
+      if (has_res(fr, A2S_RES_INPUT_ATTACHMENT, k))
+        imask |= 1u << k;
     }
-    for (k = 0; k < natt; k++) {
-      cref[k].attachment = map[k], cref[k].layout = VK_IMAGE_LAYOUT_GENERAL;
-      iref[k].attachment = has_res(fr, A2S_RES_INPUT_ATTACHMENT, k) ? map[k] : VK_ATTACHMENT_UNUSED;
-      iref[k].layout = VK_IMAGE_LAYOUT_GENERAL;
+    for (k = 0; k < nrpcache; k++) {
+      if (rpcache[k].natt == natt && rpcache[k].imask == imask && rpcache[k].zf == zf &&
+          !memcmp(rpcache[k].cf, cf, sizeof(cf))) {
+        pp->rp = rpcache[k].rp;
+        break;
+      }
     }
-    sd.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, sd.colorAttachmentCount = natt, sd.pColorAttachments = cref;
-    sd.inputAttachmentCount = natt, sd.pInputAttachments = iref;
-    if (zimg) {
-      memset(&ad[n], 0, sizeof(ad[n]));
-      ad[n].format = zimg->f, ad[n].samples = VK_SAMPLE_COUNT_1_BIT;
-      ad[n].loadOp = ad[n].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-      ad[n].storeOp = ad[n].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
-      ad[n].initialLayout = ad[n].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-      zref.attachment = n++, zref.layout = VK_IMAGE_LAYOUT_GENERAL;
-      sd.pDepthStencilAttachment = &zref;
+    if (!pp->rp) {
+      VkAttachmentDescription ad[PD_DRAW_RTS + 1];
+      VkAttachmentReference cref[PD_DRAW_RTS], iref[PD_DRAW_RTS], zref;
+      VkSubpassDescription sd = { 0 };
+      VkRenderPassCreateInfo rpi = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+
+      for (k = 0; k < natt; k++) {
+        map[k] = atts[k] ? n : VK_ATTACHMENT_UNUSED;
+        if (!atts[k])
+          continue;
+        memset(&ad[n], 0, sizeof(ad[n]));
+        ad[n].format = atts[k]->f, ad[n].samples = VK_SAMPLE_COUNT_1_BIT, ad[n].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        ad[n].storeOp = VK_ATTACHMENT_STORE_OP_STORE, ad[n].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        ad[n].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        ad[n].initialLayout = ad[n].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+        n++;
+      }
+      for (k = 0; k < natt; k++) {
+        cref[k].attachment = map[k], cref[k].layout = VK_IMAGE_LAYOUT_GENERAL;
+        iref[k].attachment = has_res(fr, A2S_RES_INPUT_ATTACHMENT, k) ? map[k] : VK_ATTACHMENT_UNUSED;
+        iref[k].layout = VK_IMAGE_LAYOUT_GENERAL;
+      }
+      sd.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, sd.colorAttachmentCount = natt, sd.pColorAttachments = cref;
+      sd.inputAttachmentCount = natt, sd.pInputAttachments = iref;
+      if (zimg) {
+        memset(&ad[n], 0, sizeof(ad[n]));
+        ad[n].format = zimg->f, ad[n].samples = VK_SAMPLE_COUNT_1_BIT;
+        ad[n].loadOp = ad[n].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        ad[n].storeOp = ad[n].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ad[n].initialLayout = ad[n].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+        zref.attachment = n++, zref.layout = VK_IMAGE_LAYOUT_GENERAL;
+        sd.pDepthStencilAttachment = &zref;
+      }
+      rpi.attachmentCount = n, rpi.pAttachments = ad, rpi.subpassCount = 1, rpi.pSubpasses = &sd;
+      CK(vkCreateRenderPass(dev, &rpi, 0, &pp->rp));
+      if (nrpcache < 128) {
+        rpcache[nrpcache].natt = natt, rpcache[nrpcache].imask = imask, rpcache[nrpcache].zf = zf;
+        memcpy(rpcache[nrpcache].cf, cf, sizeof(cf));
+        rpcache[nrpcache++].rp = pp->rp;
+      }
     }
-    rpi.attachmentCount = n, rpi.pAttachments = ad, rpi.subpassCount = 1, rpi.pSubpasses = &sd;
-    CK(vkCreateRenderPass(dev, &rpi, 0, &pp->rp));
   }
 
   {
@@ -7132,33 +7197,20 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
   new_dpool();
   sets[0] = fill_set(&vsr, pp->dl[0]);
   sets[1] = fill_set(&fsr, pp->dl[1]);
-  {
-    VkFramebufferCreateInfo fbi = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
-    unsigned n = 0;
-    int resident_views = 1;
-    for (k = 0; k < natt; k++) {
-      if (atts[k]) {
-        views[n++] = atts[k]->v;
-        if (!atts[k]->res)
-          resident_views = 0;
-      }
-    }
-    if (zimg) {
-      views[n++] = zimg->v;
-      if (!zimg->res)
+  unsigned nviews = 0;
+  int resident_views = 1;
+  VkImage att_imgs[PD_DRAW_RTS + 1];
+  for (k = 0; k < natt; k++) {
+    if (atts[k]) {
+      views[nviews] = atts[k]->v, att_imgs[nviews] = atts[k]->i, nviews++;
+      if (!atts[k]->res)
         resident_views = 0;
     }
-    // pool-mode colour views and resident-image views outlive this draw, so their framebuffers are reused
-    // until res_destroy drops a view, transient and external views stay per draw
-    if (attpool_enabled() && n && n <= PD_DRAW_RTS + 1 &&
-        ((!zimg && pooled == n) || (resident_mode && resident_views))) {
-      fb = cached_fb(pp->rp, views, n, q->tw, q->th);
-    } else {
-      fbi.renderPass = pp->rp, fbi.attachmentCount = n, fbi.pAttachments = views;
-      fbi.width = q->tw, fbi.height = q->th, fbi.layers = 1;
-      CK(vkCreateFramebuffer(dev, &fbi, 0, &arena.fb));
-      fb = arena.fb;
-    }
+  }
+  if (zimg) {
+    views[nviews] = zimg->v, att_imgs[nviews] = zimg->i, nviews++;
+    if (!zimg->res)
+      resident_views = 0;
   }
   pd_vk_last.pipeline += now_us() - t0;
   logv2("AIRJITD: vulkan draw %u/%u: pipeline ready", q->vfn, q->ffn);
@@ -7234,13 +7286,44 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
     }
     pd_vk_last.buffer_us += now_us() - tb;
     tb = now_us();
-    cb = begin();
-    job_fence(cb);
     int exact = 0;
-    uint32_t vis = pd_vis_current(&exact), vq = vis ? vis_query(cb) : 0;
-    rbi.renderPass = pp->rp, rbi.framebuffer = fb, rbi.renderArea = ra;
-    vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-    in_pass = resident_mode;
+    uint32_t vis = pd_vis_current(&exact), vq = 0;
+    int has_input_att = 0, has_writes = vsr.nwres > 0 || fsr.nwres > 0, samples_pass = 0;
+    for (k = 0; k < natt && !has_input_att; k++)
+      has_input_att = has_res(fs->refl, A2S_RES_INPUT_ATTACHMENT, k);
+    if (in_pass) {
+      for (k = 0; k < PD_METAL_TEXS && !samples_pass; k++) {
+        if ((vsr.imgs[k] && img_in_pass(vsr.imgs[k]->i)) || (fsr.imgs[k] && img_in_pass(fsr.imgs[k]->i)))
+          samples_pass = 1;
+      }
+    }
+    int cont = resident_mode && in_pass && batch && !vis && !has_input_att && !has_writes && !samples_pass &&
+               pass_rp == pp->rp && pass_w == q->tw && pass_h == q->th && pass_nviews == nviews &&
+               !memcmp(pass_views, views, nviews * sizeof(VkImageView));
+    if (cont) {
+      fb = pass_fb;
+      cb = batch;
+    } else {
+      // pool-mode colour views and resident-image views outlive this draw, so their framebuffers are reused
+      // until res_destroy drops a view, transient and external views stay per pass
+      if (attpool_enabled() && nviews && nviews <= PD_DRAW_RTS + 1 &&
+          ((!zimg && pooled == nviews) || (resident_mode && resident_views))) {
+        fb = cached_fb(pp->rp, views, nviews, q->tw, q->th);
+      } else {
+        VkFramebufferCreateInfo fbi = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+
+        fbi.renderPass = pp->rp, fbi.attachmentCount = nviews, fbi.pAttachments = views;
+        fbi.width = q->tw, fbi.height = q->th, fbi.layers = 1;
+        CK(vkCreateFramebuffer(dev, &fbi, 0, &arena.fb));
+        fb = arena.fb;
+      }
+      cb = begin();
+      job_fence(cb);
+      vq = vis ? vis_query(cb) : 0;
+      rbi.renderPass = pp->rp, rbi.framebuffer = fb, rbi.renderArea = ra;
+      vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+      in_pass = resident_mode;
+    }
     if (vis)
       vkCmdBeginQuery(cb, vis_queries[cur_arena].pool, vq, exact && lim.exact_queries ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     if (!draw_binding_cache_valid || bound_graphics_pipeline != pp->p)
@@ -7307,12 +7390,20 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
       vis_queries[cur_arena].id[vis_queries[cur_arena].n++] = vis;
       pd_vis_queued(vis);
     }
-    vkCmdEndRenderPass(cb);
-    in_pass = 0;
-    if (resident_mode && cb == batch)
-      draw_barrier(cb);
-    else
-      submit(cb);
+    if (resident_mode && cb == batch && !vis && !has_input_att && !has_writes) {
+      if (!cont) {
+        in_pass = 1, pass_rp = pp->rp, pass_fb = fb, pass_w = q->tw, pass_h = q->th;
+        pass_nviews = nviews, memcpy(pass_views, views, nviews * sizeof(VkImageView));
+        pass_nimgs = nviews, memcpy(pass_imgs, att_imgs, nviews * sizeof(VkImage));
+      }
+    } else {
+      vkCmdEndRenderPass(cb);
+      pass_reset();
+      if (resident_mode && cb == batch)
+        draw_barrier(cb);
+      else
+        submit(cb);
+    }
     pd_vk_last.drawcmd_us += now_us() - tb;
   }
   pd_vk_last.run += now_us() - t0;
