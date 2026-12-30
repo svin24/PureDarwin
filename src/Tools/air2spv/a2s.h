@@ -12,6 +12,15 @@
 
 #define A2S_ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
+// binding numbers inside the stage's set: Metal's index plus a base per kind
+enum {
+  A2S_BIND_BUFFER = 0,
+  A2S_BIND_TEXTURE = 32,
+  A2S_BIND_SAMPLER = 96,
+  A2S_BIND_CONST_SAMPLER = 112,
+  A2S_BIND_ATTACHMENT = 128,
+};
+
 // where a pointer can point: a word array we declared for a buffer, threadgroup or private memory
 enum root_kind { ROOT_BUFFER, ROOT_WG, ROOT_FN, ROOT_PRIVATE };
 
@@ -90,7 +99,7 @@ struct a2s {
   // function body pieces: variables, the prologue in the first block, then the blocks
   struct spv_buf vars, pro, body;
   uint32_t fn_id, first_label, glsl, pc_var, pc_struct;
-  uint32_t iface[160];
+  uint32_t iface[256];
   unsigned niface;
 
   struct blk *b;

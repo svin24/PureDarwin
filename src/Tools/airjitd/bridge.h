@@ -18,7 +18,7 @@
 #define PD_DRAW_HIGH_BUFS (PD_METAL_BUFS - PD_DRAW_BUFS)
 #define PD_DRAW_TEXS 16
 // the slots a stage can use, the ones past PD_DRAW_TEXS travel at the end of the extensions
-#define PD_METAL_TEXS 32
+#define PD_METAL_TEXS 64
 #define PD_DRAW_HIGH_TEXS (PD_METAL_TEXS - PD_DRAW_TEXS)
 #define PD_DRAW_RTS 8
 #define PD_CS_BUFS 31

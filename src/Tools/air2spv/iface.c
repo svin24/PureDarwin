@@ -9,8 +9,7 @@
 
 static const char *const entry_lists[] = { "air.vertex", "air.fragment", "air.kernel" };
 
-// binding numbers inside the stage's set: Metal's index plus a base per kind
-enum { BIND_BUFFER = 0, BIND_TEXTURE = 32, BIND_SAMPLER = 64, BIND_CONST_SAMPLER = 80, BIND_ATTACHMENT = 96 };
+// binding numbers inside the stage's set live in a2s.h (A2S_BIND_*)
 
 static int md_ops(LLVMValueRef node, LLVMValueRef *out, unsigned cap) {
   unsigned n = LLVMGetMDNodeNumOperands(node);
@@ -188,7 +187,7 @@ static int used_by(LLVMValueRef p, const char *prefix) {
 }
 
 static void texture_param(struct a2s *a, LLVMValueRef p, unsigned loc, const char *tname, unsigned access) {
-  struct a2s_resource *r = add_res(a, A2S_RES_TEXTURE, loc, BIND_TEXTURE + loc);
+  struct a2s_resource *r = add_res(a, A2S_RES_TEXTURE, loc, A2S_BIND_TEXTURE + loc);
   const char *lt = strchr(tname, '<');
   uint32_t st, it, var;
   int cube = !strncmp(tname, "texturecube", 11) || !strncmp(tname, "depthcube", 9), arrayed = strstr(tname, "_array") != 0, as_array = 0;
@@ -312,7 +311,7 @@ static void const_samplers(struct a2s *a) {
     if (l < 19 || strncmp(n, "__air_sampler_state", 19))
       continue;
 
-    sampler_var(a, g, A2S_RES_CONST_SAMPLER, k, BIND_CONST_SAMPLER + k, a2s_const_sampler_state(init));
+    sampler_var(a, g, A2S_RES_CONST_SAMPLER, k, A2S_BIND_CONST_SAMPLER + k, a2s_const_sampler_state(init));
     k++;
   }
 }
@@ -343,7 +342,7 @@ static void buffer_param(struct a2s *a, LLVMValueRef p, unsigned loc, unsigned a
   if (!LLVMGetFirstUse(p))
     return;
 
-  r = add_res(a, A2S_RES_BUFFER, loc, BIND_BUFFER + loc);
+  r = add_res(a, A2S_RES_BUFFER, loc, A2S_BIND_BUFFER + loc);
   r->access = access ? access : A2S_READ;
   if (a->opt->uniform_words &&
       (loc >= 32 || !a->opt->uniform_words[loc] || (r->access & A2S_WRITE)))
@@ -663,7 +662,7 @@ static void arg(struct a2s *a, LLVMValueRef desc, int list) {
       texture_param(a, p, loc, tname, access);
   } else if (!strcmp(kind, "air.sampler")) {
     if (LLVMGetFirstUse(p))
-      sampler_var(a, p, A2S_RES_SAMPLER, loc, BIND_SAMPLER + loc, 0);
+      sampler_var(a, p, A2S_RES_SAMPLER, loc, A2S_BIND_SAMPLER + loc, 0);
   } else if (!strcmp(kind, "air.vertex_input")) {
     if (LLVMGetFirstUse(p))
       vertex_input(a, p, loc);
@@ -692,7 +691,7 @@ static void arg(struct a2s *a, LLVMValueRef desc, int list) {
     a2s_set(a, p, builtin_u32(a, SpvBuiltInSampleId));
   } else if (!strcmp(kind, "air.render_target")) {
     // framebuffer fetch: the attachment as an input attachment of the same subpass
-    struct a2s_resource *r = add_res(a, A2S_RES_INPUT_ATTACHMENT, loc, BIND_ATTACHMENT + loc);
+    struct a2s_resource *r = add_res(a, A2S_RES_INPUT_ATTACHMENT, loc, A2S_BIND_ATTACHMENT + loc);
     LLVMTypeRef pt = LLVMTypeOf(p);
     int isint = LLVMGetTypeKind(a2s_scalar(pt)) == LLVMIntegerTypeKind;
     uint32_t st = isint ? spv_t_uint(&a->s) : spv_t_float(&a->s), it, var, img, w[3], v4;
