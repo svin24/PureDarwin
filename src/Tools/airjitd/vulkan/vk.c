@@ -4813,6 +4813,139 @@ int pd_vk_copy(const struct PDTexRegion *src, const struct PDTexRegion *dst, uin
   return rc;
 }
 
+static int vk_copy_buffer_locked(uint32_t src_off, uint32_t dst_off, uint32_t size) {
+  struct resident *dr = 0, *sr = 0;
+  uint64_t src_end = (uint64_t)src_off + size, dst_end = (uint64_t)dst_off + size;
+  int whole, dst_keep;
+
+  if (state != 1 || !resident_mode || !res_base || !size)
+    return 0;
+  if (src_end > res_bsize || dst_end > res_bsize)
+    return 0;
+  // overlapping copies stay on the CPU path (memmove)
+  if (src_off < dst_end && dst_off < src_end)
+    return 0;
+  if (external_by_off(dst_off))
+    return 0;
+
+  for (unsigned i = 0; i < MAX_RESIDENT; i++) {
+    struct resident *r = &residents[i];
+
+    if (!r->live || r->kind != RES_BUF || !r->b)
+      continue;
+    if (r->off <= dst_off && dst_end <= (uint64_t)r->off + r->size) {
+      if (!dr || r->gpu_newer)
+        dr = r;
+    }
+  }
+  if (!dr)
+    return 0;
+  whole = dr->off == dst_off && dr->size == size;
+  if (!whole && (dr->stale || dr->mdirty_count || (!dr->managed && !dr->gpu_newer)))
+    return 0;
+  for (unsigned i = 0; i < newer_count; i++) {
+    struct resident *s = &residents[newer_residents[i]];
+
+    if (s != dr && overlaps(s, dst_off, size))
+      return 0;
+  }
+  dst_keep = dr->gpu_newer || in_private(dr->off, dr->size);
+
+  if (_setjmp(job_fail)) {
+    dr->stale = 1;
+    return 0;
+  }
+
+  // GPU-to-GPU when the source is already up to date in a resident buffer
+  for (unsigned i = 0; i < MAX_RESIDENT; i++) {
+    struct resident *r = &residents[i];
+
+    if (!r->live || r->kind != RES_BUF || !r->b || r->stale)
+      continue;
+    if (r->off <= src_off && src_end <= (uint64_t)r->off + r->size &&
+        (r->gpu_newer || (r->managed && !r->mdirty_count))) {
+      if (!sr || r->gpu_newer)
+        sr = r;
+    }
+  }
+  if (sr && (sr->gpu_newer || dst_keep)) {
+    int conflict = 0;
+
+    for (unsigned i = 0; i < newer_count; i++) {
+      struct resident *s = &residents[newer_residents[i]];
+
+      if (s != sr && overlaps(s, src_off, size)) {
+        conflict = 1;
+        break;
+      }
+    }
+    if (!conflict) {
+      VkBufferCopy cp = { src_off - sr->off, dst_off - dr->off, size };
+      VkCommandBuffer cb = begin();
+
+      vkCmdCopyBuffer(cb, sr->b, dr->b, 1, &cp);
+      submit(cb);
+      if (whole && dr->mdirty && dr->mdirty_count) {
+        memset(dr->mdirty, 0, (dr->size + RES_CHUNK - 1) / RES_CHUNK);
+        dr->mdirty_count = 0;
+      }
+      sr->used = ++use_clock, dr->used = ++use_clock;
+      zero_end(dst_off, size, 0);
+      externals_written(dst_off, size);
+      small_buffer_invalidate(dst_off, size);
+      range_hash_invalidate(dst_off, size);
+      res_written(dr);
+      return 1;
+    }
+  }
+
+  // staged CPU-to-GPU upload directly into a private or already GPU-newer destination
+  if (!dst_keep)
+    return 0;
+  for (unsigned i = 0; i < newer_count; i++) {
+    if (overlaps(&residents[newer_residents[i]], src_off, size))
+      return 0;
+  }
+  zero_end(src_off, size, 1);
+  for (uint32_t at = 0; at < size; at += RES_STAGE) {
+    uint32_t len = size - at < RES_STAGE ? size - at : RES_STAGE;
+    struct buf st = new_buf(len, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    VkBufferCopy cp = { st.off, (dst_off - dr->off) + at, len };
+    VkCommandBuffer cb;
+
+    to_map(st.map, res_base + src_off + at, len);
+    cb = begin();
+    vkCmdCopyBuffer(cb, st.b, dr->b, 1, &cp);
+    submit(cb);
+    pd_vk_last.up_bytes += len;
+    if (at + len < size && upload_full()) {
+      pd_vk_flush(1);
+      if (mapped_bytes + hblock_bytes > map_budget)
+        trim_blocks(map_budget / 4);
+    }
+  }
+  if (whole && dr->mdirty && dr->mdirty_count) {
+    memset(dr->mdirty, 0, (dr->size + RES_CHUNK - 1) / RES_CHUNK);
+    dr->mdirty_count = 0;
+  }
+  dr->used = ++use_clock;
+  zero_end(dst_off, size, 0);
+  externals_written(dst_off, size);
+  small_buffer_invalidate(dst_off, size);
+  range_hash_invalidate(dst_off, size);
+  res_written(dr);
+  return 1;
+}
+
+int pd_vk_copy_buffer(uint32_t src_off, uint32_t dst_off, uint32_t size) {
+  int rc;
+
+  pd_vk_lock();
+  rc = vk_copy_buffer_locked(src_off, dst_off, size);
+  pd_vk_unlock();
+  return rc;
+}
+
 // the sampler message's flags word: bit 31 normalized, bits 0/2 min/mag linear, address modes at 8 12 16
 static VkSamplerAddressMode addr_mode(unsigned m) {
   switch (m) {

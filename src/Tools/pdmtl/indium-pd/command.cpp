@@ -937,6 +937,10 @@ namespace IndiumPD {
 						fprintf(stderr, "indium-pd: blit of %zu bytes at %zu to %zu runs past a buffer (%zu, %zu bytes), cut to %zu\n", (size_t)size,
 						        (size_t)srcOff, (size_t)dstOff, (size_t)s->length(), (size_t)d->length(), n);
 				}
+				if (!n)
+					return;
+				if (pdmtl_copy_buffer(s->offset() + (uint32_t)srcOff, d->offset() + (uint32_t)dstOff, (uint32_t)n))
+					return;
 				// blits run on the CPU against the arena: what the GPU wrote comes back first
 				pdmtl_sync(s->offset() + (uint32_t)srcOff, (uint32_t)n);
 				pdmtl_sync(d->offset() + (uint32_t)dstOff, (uint32_t)n);
