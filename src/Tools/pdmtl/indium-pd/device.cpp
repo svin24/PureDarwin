@@ -351,7 +351,7 @@ namespace IndiumPD {
 	                 bool cpuWritten): _device(device), _desc(desc), _off(off), _owned(false), _backing(std::move(backing)),
 	                 _cpuWritten(cpuWritten) {
 		_total = plan(desc);
-		if (device)
+		if (device && desc.textureType != Indium::TextureType::eTextureBuffer)
 			pdmtl_dirty(_off, (uint32_t)_total);
 	}
 
@@ -959,8 +959,10 @@ namespace IndiumPD {
 
 		if (!b)
 			return nullptr;
+		// texture buffers bind through res_buffer directly, which already tracks buffer modifications
+		bool cpuWritten = descriptor.textureType != Indium::TextureType::eTextureBuffer;
 		return std::make_shared<Texture>(std::dynamic_pointer_cast<Device>(b->device()), descriptor, b->offset() + (uint32_t)offset,
-		                                 b, true);
+		                                 b, cpuWritten);
 	}
 
 	bool linkSurface(std::shared_ptr<Indium::Texture> texture, std::shared_ptr<SurfaceLink> link) {

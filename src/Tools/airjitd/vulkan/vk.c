@@ -3733,7 +3733,11 @@ void pd_vk_sync(uint32_t off, uint32_t len) {
 static void vk_sync_locked(uint32_t off, uint32_t len) {
   if (state != 1 || !resident_mode || _setjmp(job_fail))
     return;
-  sync_range(off, len);
+  if (sync_range(off, len)) {
+    static unsigned shown;
+    if (shown++ < 40)
+      logv("AIRJITD: vk_sync 0x%x + %u", off, len);
+  }
 }
 
 void pd_vk_sync_all(void) {
@@ -4401,9 +4405,11 @@ static VkBuffer res_buffer(uint8_t *base, uint32_t off, uint32_t size, int write
   for (unsigned i = 0; !(bisect() & 1) && i < newer_count; i++) {
     struct resident *s = &residents[newer_residents[i]];
 
-    if (s->kind == RES_BUF && s->b && off >= s->off && (uint64_t)off + size <= (uint64_t)s->off + s->size &&
-        (off != s->off || size != s->size)) {
-      slot_stats.inside++;
+    if (s->kind == RES_BUF && s->b && !s->stale && (!s->managed || !s->mdirty_count) &&
+        off >= s->off && (uint64_t)off + size <= (uint64_t)s->off + s->size &&
+        (lim.bind_align <= 1 || (off - s->off) % lim.bind_align == 0)) {
+      if (off != s->off || size != s->size)
+        slot_stats.inside++;
       s->used = ++use_clock;
       res_boff = off - s->off, res_brange = size ? size : VK_WHOLE_SIZE;
       if (out)
@@ -4555,36 +4561,62 @@ static VkBuffer res_buffer(uint8_t *base, uint32_t off, uint32_t size, int write
 }
 
 // a buffer the gpu wrote is read back before the job allocates, as a sync while binding frees the job's own buffers.
-// only a resident buffer matching a large binding exactly stays on the gpu, res_buffer then uses it as is
-static void presync_buffers(const struct PDDrawBuffer *bufs, unsigned n) {
-  for (unsigned i = 0; i < n; i++) {
-    const struct PDDrawBuffer *b = &bufs[i];
-    struct resident *exact;
+// exact and aligned sub-range bindings inside a single GPU-written buffer stay on the gpu for res_buffer to bind
+static void presync_buffer_one(uint32_t off, uint32_t size) {
+  struct resident *exact, *cover = 0;
+  int conflict = 0;
 
-    if (!b->size)
-      continue;
-    exact = res_lookup(b->off, b->size, 0x627566ull, RES_BUF);
-    if (exact && !exact->stale) {
-      if (exact->gpu_newer && b->size <= RES_SMALL_BUFFER) {
-        // small GPU-written buffers are staged through bridge memory on their next read
-        sync_range(b->off, b->size);
-        pd_vk_dirty(b->off, b->size);
-      }
-      continue;
+  if (!size)
+    return;
+  exact = res_lookup(off, size, 0x627566ull, RES_BUF);
+  if (exact && !exact->stale) {
+    if (exact->gpu_newer && size <= RES_SMALL_BUFFER && !in_managed(off, size) && (bisect() & 1)) {
+      sync_range(off, size);
+      pd_vk_dirty(off, size);
     }
+    return;
+  }
+  if (!(bisect() & 1)) {
     for (unsigned k = 0; k < newer_count; k++) {
       struct resident *s = &residents[newer_residents[k]];
 
-      if (!s->gpu_newer || !overlaps(s, b->off, b->size))
+      if (!s->gpu_newer || !overlaps(s, off, size))
         continue;
-      if (s->kind == RES_BUF && s->off == b->off && s->size == b->size && b->size > RES_SMALL_BUFFER)
+      if (!cover && s->kind == RES_BUF && s->b && !s->stale && (!s->managed || !s->mdirty_count) &&
+          s->off <= off && (uint64_t)off + size <= (uint64_t)s->off + s->size &&
+          (lim.bind_align <= 1 || (off - s->off) % lim.bind_align == 0)) {
+        cover = s;
         continue;
-      // back in the bridge, and every resident copy of these bytes uploads them again when next used
-      sync_range(b->off, b->size);
-      pd_vk_dirty(b->off, b->size);
+      }
+      conflict = 1;
       break;
     }
+    if (cover && !conflict)
+      return;
   }
+  for (unsigned k = 0; k < newer_count; k++) {
+    struct resident *s = &residents[newer_residents[k]];
+
+    if (!s->gpu_newer || !overlaps(s, off, size))
+      continue;
+    if (s->kind == RES_BUF && s->off == off && s->size == size && (size > RES_SMALL_BUFFER || in_managed(off, size)))
+      continue;
+    {
+      static unsigned shown;
+      if (shown++ < 40)
+        logv("AIRJITD: presync_buf 0x%x + %u vs %d 0x%x + %u (stale=%d mdirty=%u)", off, size, s->kind, s->off, s->size,
+             s->stale, s->mdirty_count);
+    }
+    // back in the bridge, and every resident copy of these bytes uploads them again when next used
+    sync_range(off, size);
+    pd_vk_dirty(off, size);
+    break;
+  }
+}
+
+static void presync_buffers(const struct PDDrawBuffer *bufs, unsigned n) {
+  for (unsigned i = 0; i < n; i++)
+    presync_buffer_one(bufs[i].off, bufs[i].size);
 }
 
 static uint64_t layout_key(const struct PDDrawTex *t, const struct PDTexLayout *l, int extra) {
@@ -6852,17 +6884,27 @@ static struct pipe *draw_pipe(struct PDDrawRequest *q, const struct PDDrawExt *x
 
 // a texture the GPU wrote under another shape (a colour attachment, sampled with all its levels) comes back to the bridge before the job allocates anything,
 // since syncing from inside the binding would flush the batch and free the job's own buffers and views
-static void presync_textures(const struct PDDrawTex *texs, const struct PDTexLayout *layouts, unsigned n) {
-  for (unsigned i = 0; i < n; i++) {
-    const struct PDDrawTex *t = &texs[i];
-    const struct PDTexLayout *l = layouts && (layouts[i].flags & PD_TEXLAYOUT_SET) ? &layouts[i] : 0;
+static void presync_textures(const struct PDDrawTex *texs, const struct PDTexLayout *layouts, unsigned nt,
+                             const struct a2s_reflect *refl) {
+  for (unsigned i = 0; i < refl->nres; i++) {
+    const struct a2s_resource *r = &refl->res[i];
+    const struct PDDrawTex *t;
+    const struct PDTexLayout *l;
     VkBufferImageCopy cp[TEX_REGIONS];
     uint64_t span;
     uint64_t key;
     struct resident *exact;
 
+    if (r->kind != A2S_RES_TEXTURE || r->metal >= nt)
+      continue;
+    t = &texs[r->metal];
     if (!t->w || t->fmt >= NFMTS)
       continue;
+    if (r->texel) {
+      presync_buffer_one(t->off, (uint32_t)fmt_row_bytes(t->fmt, t->w));
+      continue;
+    }
+    l = layouts && (layouts[r->metal].flags & PD_TEXLAYOUT_SET) ? &layouts[r->metal] : 0;
     // depth is sampled from the attachment it was drawn as
     if (fmts[t->fmt].kind == 'd') {
       exact = res_lookup(t->off, t->bpr * t->h, layout_key(t, 0, 0x7a), RES_DEPTH);
@@ -6883,6 +6925,13 @@ static void presync_textures(const struct PDDrawTex *texs, const struct PDTexLay
         continue;
       if (s->kind == RES_IMG && s->off == t->off && (s->key == layout_key(t, l, 0) || s->key == layout_key(t, l, 1)))
         continue;
+      {
+        static unsigned shown;
+        if (shown++ < 40)
+          logv("AIRJITD: presync_tex 0x%x + %llu (%ux%u fmt %u l=%d lv=%u sl=%u) vs kind=%d 0x%x + %u", t->off,
+               (unsigned long long)span, t->w, t->h, t->fmt, l != 0, l ? l->levels : 1, l ? l->slices : 1, s->kind, s->off,
+               s->size);
+      }
       // back in the bridge, and every resident copy of these bytes uploads them again when next used
       sync_range(t->off, (uint32_t)span);
       pd_vk_dirty(t->off, (uint32_t)span);
@@ -6935,9 +6984,6 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
   if (resident_mode) {
     presync_buffers(vbuf, PD_METAL_BUFS);
     presync_buffers(fbuf, PD_METAL_BUFS);
-    presync_textures(ftex, flay, nft);
-    if (x)
-      presync_textures(vtex, vlay, nvt);
   }
 
   logv2("AIRJITD: vulkan draw %u/%u: translate", q->vfn, q->ffn);
@@ -6947,7 +6993,13 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
     unsigned np = 0;
 
     for (unsigned i = 0; i < PD_METAL_BUFS; i++) {
+      int gpu = 0;
+
       if (!fbuf[i].size || fbuf[i].off > bsize || fbuf[i].size > bsize - fbuf[i].off)
+        continue;
+      for (unsigned m = 0; resident_mode && m < newer_count && !gpu; m++)
+        gpu = overlaps(&residents[newer_residents[m]], fbuf[i].off, fbuf[i].size);
+      if (gpu)
         continue;
       pins[np].metal = i, pins[np].data = base + fbuf[i].off;
       pins[np].size = fbuf[i].size < PIN_MAX_BYTES ? fbuf[i].size : PIN_MAX_BYTES;
@@ -6958,6 +7010,10 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
   logv2("AIRJITD: vulkan draw %u/%u: translated", q->vfn, q->ffn);
   if (vs->refl->stage != A2S_VERTEX || fs->refl->stage != A2S_FRAGMENT)
     decline("stages are not a vertex and a fragment function");
+  if (resident_mode) {
+    presync_textures(ftex, flay, nft, fs->refl);
+    presync_textures(vtex, vlay, nvt, vs->refl);
+  }
 
   // fragment inputs take the locations of the vertex outputs with the same names: a copy of the
   // fragment module per vertex function
