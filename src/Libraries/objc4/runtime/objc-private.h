@@ -880,6 +880,10 @@ inline void operator delete(void* p) noexcept(true) { free(p); }
 inline void operator delete[](void* p) noexcept(true) { free(p); }
 inline void operator delete(void* p, const std::nothrow_t&) noexcept(true) { free(p); }
 inline void operator delete[](void* p, const std::nothrow_t&) noexcept(true) { free(p); }
+#if __cpp_sized_deallocation
+inline void operator delete(void* p, std::size_t) noexcept(true) { free(p); }
+inline void operator delete[](void* p, std::size_t) noexcept(true) { free(p); }
+#endif
 #pragma clang diagnostic pop
 #endif
 
