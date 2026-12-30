@@ -3,6 +3,7 @@
 // and IndiumKit::Layer (indium-pd's pdmtl swapchain) behind it. MRC, like darling-metal
 #import <MetalKit/MTKView.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CAMetalLayer-Private.h>
 
 #import <Metal/MTLDeviceInternal.h>
 #import <Metal/MTLDrawableInternal.h>
@@ -504,13 +505,24 @@ static double now(void) {
   _preferredFramesPerSecond = 60, _framebufferOnly = YES, _clearDepth = 1;
   _sampleCount = 1, _depthStencilAttachmentTextureUsage = MTLTextureUsageRenderTarget;
   _depthStencilStorageMode = MTLStorageModePrivate, _multisampleColorAttachmentTextureUsage = MTLTextureUsageRenderTarget;
+  if (!_layer) {
+    _layer = [[CAMetalLayer alloc] init];
+    _layer.pixelFormat = _colorPixelFormat;
+    [super setLayer:_layer];
+  }
+}
+
+- (CALayer *)makeBackingLayer {
+  return _layer ? _layer : [CAMetalLayer layer];
 }
 
 - (instancetype)initWithFrame:(CGRect)frame device:(id<MTLDevice>)device {
   if (!(self = [super initWithFrame:frame]))
     return nil;
-  [self setDefaults];
   _size = frame.size;
+  [self setDefaults];
+  if (_size.width > 0 && _size.height > 0)
+    _layer.bounds = CGRectMake(0, 0, _size.width, _size.height);
   self.device = device;
   return self;
 }
@@ -519,8 +531,10 @@ static double now(void) {
 - (instancetype)initWithCoder:(NSCoder *)coder {
   if (!(self = [super initWithCoder:coder]))
     return nil;
-  [self setDefaults];
   _size = [self frame].size;
+  [self setDefaults];
+  if (_size.width > 0 && _size.height > 0)
+    _layer.bounds = CGRectMake(0, 0, _size.width, _size.height);
   return self;
 }
 
@@ -596,17 +610,20 @@ static double now(void) {
   [self releaseDrawables];
   if (_glfw)
     return;
-  [_layer release];
-  _layer = nil;
   if (![self window])
     return;
 
   CGRect r = [self rectInWindow];
-  if (!(_layer = [[CAMetalLayer alloc] initWithWindowNumber:[[self window] windowNumber] origin:r.origin size:r.size]))
-    return;
+  if (!_layer) {
+    _layer = [[CAMetalLayer alloc] init];
+    [super setLayer:_layer];
+  }
   _size = r.size;
   _layer.pixelFormat = _colorPixelFormat;
   _layer.device = _device;
+  if (![_layer _pdIsAttached] &&
+      ![_layer _pdAttachToWindowNumber:[[self window] windowNumber] origin:r.origin size:r.size])
+    return;
   _timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / (_preferredFramesPerSecond > 0 ? _preferredFramesPerSecond : 60)
                                             target:self
                                           selector:@selector(_drawFromTimer:)
@@ -758,8 +775,10 @@ static double now(void) {
     }
     _glfw = glfwCreateWindow((int)_size.width, (int)_size.height, _title ? [_title UTF8String] : "Metal", NULL, NULL);
     [_layer release];
+    _layer = nil;
     if (!_glfw || !(_layer = [[CAMetalLayer alloc] initWithGLFWWindow:_glfw]))
       return;
+    [super setLayer:_layer];
     _layer.pixelFormat = _colorPixelFormat;
     _layer.device = _device;
   }
