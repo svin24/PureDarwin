@@ -70,8 +70,11 @@ void PDViewControllersAppear(NSView *view, BOOL appear, BOOL recurse) {
 -(void)dealloc {
    for(NSViewController *child in _childViewControllers)
     child->_parentViewController=nil;
-   if(_view!=nil && PDViewControllerForView(_view)==self)
+   if(_view!=nil && PDViewControllerForView(_view)==self){
     objc_setAssociatedObject(_view,&PDControllerKey,nil,OBJC_ASSOCIATION_ASSIGN);
+    if([_view nextResponder]==self)
+     [_view setNextResponder:[self nextResponder]];
+   }
    [_childViewControllers release];
    [_presentations release];
    [_editors release];
@@ -154,14 +157,24 @@ void PDViewControllersAppear(NSView *view, BOOL appear, BOOL recurse) {
 
 -(void)setView:(NSView *)value {
    value=[value retain];
-   if(_view!=nil && PDViewControllerForView(_view)==self)
+   if(_view!=nil && PDViewControllerForView(_view)==self){
     objc_setAssociatedObject(_view,&PDControllerKey,nil,OBJC_ASSOCIATION_ASSIGN);
+    if([_view nextResponder]==self)
+     [_view setNextResponder:[self nextResponder]];
+    [self setNextResponder:nil];
+   }
    [_view release];
    [_autounbinder release];
    _autounbinder=nil;
    _view=value;
-   if(_view!=nil)
+   if(_view!=nil){
     objc_setAssociatedObject(_view,&PDControllerKey,self,OBJC_ASSOCIATION_ASSIGN);
+    NSResponder *after=[_view nextResponder];
+    if(after!=self){
+     [self setNextResponder:after];
+     [_view setNextResponder:self];
+    }
+   }
 }
 
 -(void)loadView {

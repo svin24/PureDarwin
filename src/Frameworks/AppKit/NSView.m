@@ -9,6 +9,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 #import <AppKit/PDControlDrawing.h>
 #import <AppKit/NSView.h>
+#import <AppKit/NSViewController.h>
 #import "NSLayoutPrivate.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -1045,6 +1046,7 @@ static void updateMetalLayer(NSView *self){
 }
 
 void PDViewControllersAppear(NSView *view, BOOL appear, BOOL recurse);
+NSViewController *PDViewControllerForView(NSView *view);
 
 -(void)_setWindow:(NSWindow *)window {
     if (_window != window) {
@@ -1083,7 +1085,13 @@ void PDViewControllersAppear(NSView *view, BOOL appear, BOOL recurse);
 
    [_window invalidateCursorRectsForView:self]; // this also invalidates tracking areas
 
-   [self setNextResponder:superview];
+   NSViewController *controller=PDViewControllerForView(self);
+   if(controller!=nil){
+    [self setNextResponder:controller];
+    [controller setNextResponder:superview];
+   }
+   else
+    [self setNextResponder:superview];
 }
 
 -(void)_insertSubview:(NSView *)view atIndex:(NSUInteger)index {
