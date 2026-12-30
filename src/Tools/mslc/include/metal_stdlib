@@ -683,6 +683,7 @@ inline mem_flags operator|(mem_flags a, mem_flags b) {
 }
 __attribute__((convergent, nothrow)) void __pd_wg_barrier(uint, uint) __asm__("air.wg.barrier");
 __attribute__((convergent, nothrow)) void __pd_simd_barrier(uint, uint) __asm__("air.simdgroup.barrier");
+__attribute__((nothrow)) void __pd_mem_barrier(uint, uint) __asm__("air.mem_barrier");
 inline void threadgroup_barrier(mem_flags f) {
   __pd_wg_barrier((uint)f, 1);
 }
@@ -707,7 +708,18 @@ __attribute__((convergent, nothrow)) bool simd_all(bool) __asm__("air.simd_all")
 __attribute__((convergent, nothrow)) bool simd_any(bool) __asm__("air.simd_any");
 
 // atomics: air.atomic.<global|local>.<op>.<s|u>.i32(ptr, value, order, scope, volatile)
-enum memory_order { memory_order_relaxed = 0 };
+enum memory_order {
+  memory_order_relaxed = 0,
+  memory_order_acquire = 2,
+  memory_order_release = 3,
+  memory_order_acq_rel = 4,
+  memory_order_seq_cst = 5
+};
+enum thread_scope { thread_scope_device = 1, thread_scope_threadgroup = 2, thread_scope_simdgroup = 4 };
+inline void atomic_thread_fence(mem_flags f, memory_order o, thread_scope s) {
+  (void)o;
+  __pd_mem_barrier((uint)f, (uint)s);
+}
 // atomic_int and atomic_uint are clang's OpenCL _Atomic types, same layout
 
 #define PD_ATOMIC(fn, op)                                                                                               \
@@ -738,6 +750,7 @@ PD_ATOMIC(fetch_max, "max")
 PD_ATOMIC(fetch_and, "and")
 PD_ATOMIC(fetch_or, "or")
 PD_ATOMIC(fetch_xor, "xor")
+PD_ATOMIC(exchange, "xchg")
 
 // textures and samplers: opaque handles in device (textures) and constant (samplers) memory
 enum class access { sample, read, write, read_write };
@@ -957,6 +970,9 @@ template <class T, access A = access::sample> struct texture2d {
   uint get_height(uint lod = 0) const {
     return __pd_height_2d(__h, lod);
   }
+  void fence() const {
+    __pd_mem_barrier((uint)mem_flags::mem_texture, 1);
+  }
 };
 
 // 2D array textures: the slice follows the coordinate, as air2spv decodes array operands
@@ -1026,6 +1042,9 @@ template <class T, access A = access::sample> struct texture2d_array {
   uint get_array_size() const {
     return __pd_size_2da(__h);
   }
+  void fence() const {
+    __pd_mem_barrier((uint)mem_flags::mem_texture, 1);
+  }
 };
 
 // cube textures in Apple's shapes: sample (coordinate, lod given, lod or bias, min lod, 0), read and write by
@@ -1093,6 +1112,9 @@ template <class T, access A = access::sample> struct texturecube {
   uint get_height(uint lod = 0) const {
     return __pd_height_cube(__h, lod);
   }
+  void fence() const {
+    __pd_mem_barrier((uint)mem_flags::mem_texture, 1);
+  }
 };
 
 // texel buffers in Apple's shapes: read (index, access), write (index, colour, access), get_width
@@ -1131,6 +1153,9 @@ template <class T, access A = access::read> struct texture_buffer {
   }
   uint get_width() const {
     return __pd_width_buf(__h);
+  }
+  void fence() const {
+    __pd_mem_barrier((uint)mem_flags::mem_texture, 1);
   }
 };
 
@@ -1409,6 +1434,9 @@ template <class T, access A = access::sample> struct texture3d {
   }
   uint get_depth(uint lod = 0) const {
     return __pd_depth_3d(__h, lod);
+  }
+  void fence() const {
+    __pd_mem_barrier((uint)mem_flags::mem_texture, 1);
   }
 };
 

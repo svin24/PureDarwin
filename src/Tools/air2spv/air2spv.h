@@ -74,7 +74,7 @@ struct a2s_pc {
   uint32_t metal;
 };
 
-#define A2S_MAX_RES 64
+#define A2S_MAX_RES 128
 #define A2S_MAX_VARYINGS 32
 #define A2S_MAX_PC 32
 
@@ -213,8 +213,8 @@ static inline uint32_t a2s_sampler_flags(uint64_t s) {
 // 64 + i: storage texture i holds BGRA bytes in an RGBA image (devices without BGRA storage), reads and
 // writes swap red and blue
 #define A2S_SPEC_BGRA 64
-// 96 + i: stage_in attribute i has a signed format this many bits wide (8 or 16), 32 = nothing to extend
-#define A2S_SPEC_VIN_SIGNED 96
+// 192 + i: stage_in attribute i has a signed format this many bits wide (8 or 16), 32 = nothing to extend
+#define A2S_SPEC_VIN_SIGNED 192
 
 // translates the entry function of one metallib. words is malloc'd, errors go to err
 int a2s_translate(const uint8_t *mtl, uint32_t size, const struct a2s_options *opt, uint32_t **words,

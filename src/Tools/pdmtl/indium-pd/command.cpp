@@ -1156,6 +1156,12 @@ namespace IndiumPD {
 	}
 
 	void CommandBuffer::commit() {
+		{
+			std::lock_guard<std::mutex> lock(_mu);
+			if (_submitted)
+				return;
+			_submitted = true;
+		}
 		auto d = _device.lock();
 
 		_committed = hostSeconds();
@@ -1178,7 +1184,15 @@ namespace IndiumPD {
 	}
 
 	void CommandBuffer::addScheduledHandler(Handler handler) {
-		_scheduled.push_back(std::move(handler));
+		{
+			std::lock_guard<std::mutex> lock(_mu);
+			if (!_started) {
+				_scheduled.push_back(std::move(handler));
+				return;
+			}
+		}
+		if (handler)
+			handler(shared_from_this());
 	}
 
 	void CommandBuffer::noteDrawable(const std::shared_ptr<Texture> &texture) {
@@ -1213,7 +1227,15 @@ namespace IndiumPD {
 	}
 
 	void CommandBuffer::addCompletedHandler(Handler handler) {
-		_completed.push_back(std::move(handler));
+		{
+			std::lock_guard<std::mutex> lock(_mu);
+			if (!_done) {
+				_completed.push_back(std::move(handler));
+				return;
+			}
+		}
+		if (handler)
+			handler(shared_from_this());
 	}
 
 	void CommandBuffer::waitUntilCompleted() {
@@ -1250,12 +1272,18 @@ namespace IndiumPD {
 		auto self = shared_from_this();
 
 		if (!_started) {
-			_started = true;
+			std::vector<Handler> scheduled;
+			{
+				std::lock_guard<std::mutex> lock(_mu);
+				_started = true;
+				scheduled.swap(_scheduled);
+			}
 			// scheduling is the wait in the device's queue
 			kernelStart = _committed;
 			kernelEnd = hostSeconds();
-			for (auto &h: _scheduled) {
-				h(self);
+			for (auto &h: scheduled) {
+				if (h)
+					h(self);
 			}
 			_start = hostSeconds();
 			for (auto &w: _waits)
@@ -1276,7 +1304,7 @@ namespace IndiumPD {
 					return false;
 				pullSurfaces();
 			}
-			if (_nextJob == _jobs.size())
+			if (_nextJob >= _jobs.size())
 				break;
 			_surfacesStale = true;
 			_jobs[_nextJob++]();
@@ -1314,14 +1342,24 @@ namespace IndiumPD {
 		_surfaceUses.clear();
 		_jobs.clear();
 		_waits.clear();
+		_nextJob = 0;
+		_nextWait = 0;
 		_resources.clear();
 		_present.clear();
-		for (auto &h: _completed) {
-			h(self);
-		}
-		{
-			std::lock_guard<std::mutex> lock(_mu);
-			_done = true;
+		for (;;) {
+			std::vector<Handler> completed;
+			{
+				std::lock_guard<std::mutex> lock(_mu);
+				completed.swap(_completed);
+				if (completed.empty()) {
+					_done = true;
+					break;
+				}
+			}
+			for (auto &h: completed) {
+				if (h)
+					h(self);
+			}
 		}
 		_cv.notify_all();
 		return true;

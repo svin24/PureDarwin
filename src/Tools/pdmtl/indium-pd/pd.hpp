@@ -376,7 +376,7 @@ namespace IndiumPD {
 		double _committed = 0, _start = 0;
 		std::mutex _mu;
 		std::condition_variable _cv;
-		bool _done = false, _jobsDone = false, _surfacesStale = false;
+		bool _submitted = false, _done = false, _jobsDone = false, _surfacesStale = false;
 	};
 
 	// INDIUM_PD_PROFILE=1: once a second, frames and where their time went (jobs by part, waits, presents)

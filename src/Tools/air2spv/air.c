@@ -1257,7 +1257,7 @@ static struct handle attachment(struct a2s *a, unsigned rt) {
     a2s_fail(a, "too many resources");
   r = &a->r->res[a->r->nres];
   memset(r, 0, sizeof(*r));
-  r->kind = A2S_RES_ATTACHMENT_IMAGE, r->metal = rt, r->set = a->opt->set, r->binding = 96 + rt;
+  r->kind = A2S_RES_ATTACHMENT_IMAGE, r->metal = rt, r->set = a->opt->set, r->binding = A2S_BIND_ATTACHMENT + rt;
   r->elem = 'f', r->storage = 1, r->dim = 2, r->access = A2S_READ | A2S_WRITE;
   it = spv_t_image(&a->s, spv_t_float(&a->s), SpvDim2D, 2, SpvImageFormatUnknown);
   var = spv_var(&a->s, spv_t_ptr(&a->s, SpvStorageClassUniformConstant, it), SpvStorageClassUniformConstant);

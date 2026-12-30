@@ -1384,6 +1384,8 @@ static const struct {
   { VK_FORMAT_R32G32_SINT, 8, 'i' },          { VK_FORMAT_R32G32B32A32_SINT, 16, 'i' },
   // ASTC 4x4 (texture.h 55-56), block compressed as the BC formats: what MoltenVK offers on an Apple family GPU
   { VK_FORMAT_ASTC_4x4_UNORM_BLOCK, 16, 'c' }, { VK_FORMAT_ASTC_4x4_SRGB_BLOCK, 16, 'c' },
+  // RG11B10Float (texture.h 57)
+  { VK_FORMAT_B10G11R11_UFLOAT_PACK32, 4, 'h' },
 };
 // fmts[] entry of R8G8B8A8_UNORM
 #define FMT_RGBA8 4
@@ -5473,7 +5475,7 @@ static void stage_written(struct stage_res *s, struct resident *r) {
     s->wres[s->nwres++] = r;
 }
 
-static struct img jobimgs[96];
+static struct img jobimgs[PD_METAL_TEXS * 2 + 32];
 static unsigned njobimgs;
 
 // the view a shader's texture declaration takes
@@ -5971,15 +5973,15 @@ static VkDescriptorSet alloc_set(VkDescriptorSetLayout l) {
 // spec constants: 0-2 the threadgroup, 8-10 the workgroup, 3-4 tile size, 16 + i bound sampler i
 // addresses texels
 struct spec {
-  VkSpecializationMapEntry e[64];
-  uint32_t v[64];
+  VkSpecializationMapEntry e[160];
+  uint32_t v[160];
   VkSpecializationInfo info;
 };
 
 static void spec_add(struct spec *sp, uint32_t id, uint32_t v) {
   unsigned n = sp->info.mapEntryCount;
 
-  if (n == 64)
+  if (n == 160)
     return;
   sp->e[n].constantID = id, sp->e[n].offset = n * 4, sp->e[n].size = 4, sp->v[n] = v;
   sp->info.mapEntryCount = n + 1, sp->info.dataSize = (n + 1) * 4;

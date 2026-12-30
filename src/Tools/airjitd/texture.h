@@ -74,6 +74,8 @@ enum {
   // ASTC 4x4, 16 bytes a block: only a GPU that decodes it takes these (no CPU decoder)
   PD_FMT_ASTC_4X4 = 55,
   PD_FMT_ASTC_4X4_SRGB = 56,
+  // packed unsigned float HDR colour format (MTLPixelFormatRG11B10Float)
+  PD_FMT_RG11B10F = 57,
   PD_FMT_COUNT
 };
 
