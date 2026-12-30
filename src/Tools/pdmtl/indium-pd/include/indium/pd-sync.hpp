@@ -25,7 +25,7 @@ namespace IndiumPD {
 	// placement heaps: one arena range, with buffers and textures placed at offsets in it (aliasing each other)
 	std::shared_ptr<void> newArenaRange(size_t size);
 	std::shared_ptr<Indium::Buffer> newPlacedBuffer(std::shared_ptr<Indium::Device> device, std::shared_ptr<void> range, size_t offset,
-	                                                size_t length);
+	                                                size_t length, int managed = 0);
 	std::shared_ptr<Indium::Texture> newPlacedTexture(std::shared_ptr<Indium::Device> device, std::shared_ptr<void> range, size_t offset,
 	                                                  const Indium::TextureDescriptor &descriptor);
 	// a texture over a buffer's bytes, rows have to be the format's tight rows

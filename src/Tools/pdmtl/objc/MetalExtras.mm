@@ -1228,8 +1228,10 @@ static NSUInteger pdAlignUp(NSUInteger n, NSUInteger a) {
 }
 - (id<MTLBuffer>)placeBuffer:(NSUInteger)length options:(NSUInteger)options offset:(NSUInteger)offset {
   if (offset + length > _size) return nil;
+  NSUInteger mode = _storageMode ? _storageMode : ((options >> 4) & 0xf);
+  int managed = mode == MTLStorageModePrivate ? 2 : mode == MTLStorageModeManaged ? 1 : 0;
   auto device = ((MTLDeviceInternal *)_device).device;
-  MTLBufferInternal *b = [[MTLBufferInternal alloc] initWithBuffer:IndiumPD::newPlacedBuffer(device, _range, offset, length)
+  MTLBufferInternal *b = [[MTLBufferInternal alloc] initWithBuffer:IndiumPD::newPlacedBuffer(device, _range, offset, length, managed)
                                                            device:_device resourceOptions:options];
   objc_setAssociatedObject(b, &pdHeapKey, self, OBJC_ASSOCIATION_RETAIN);
   objc_setAssociatedObject(b, &pdHeapOffsetKey, @(offset), OBJC_ASSOCIATION_RETAIN);

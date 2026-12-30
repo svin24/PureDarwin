@@ -3773,16 +3773,17 @@ static void vk_finish_locked(void) {
   res_readback_buffers();
 }
 
-// the managed buffers' bridge ranges
-#define MANAGED 8192
+// the managed buffers' bridge ranges (sorted by offset; placement heaps may overlap)
+#define MANAGED 32768
 static struct {
   uint32_t off, len;
+  uint64_t max_end;
   // private storage: the CPU never reads it, the GPU's writes are not read back at finish
   int priv;
 } managed[MANAGED];
 static unsigned nmanaged;
 
-// the ranges are heap allocations, sorted by offset and never overlapping: the count of those starting before at
+// the count of entries starting before at
 static unsigned managed_before(uint64_t at) {
   unsigned lo = 0, hi = nmanaged;
 
@@ -3797,25 +3798,47 @@ static unsigned managed_before(uint64_t at) {
   return lo;
 }
 
-static int in_managed(uint32_t off, uint32_t len) {
+static void managed_recompute(unsigned from) {
+  uint64_t mx = from ? managed[from - 1].max_end : 0;
+
+  for (unsigned k = from; k < nmanaged; k++) {
+    uint64_t end = (uint64_t)managed[k].off + managed[k].len;
+
+    if (end > mx)
+      mx = end;
+    managed[k].max_end = mx;
+  }
+}
+
+static int managed_find(uint32_t off, uint32_t len, int need_priv) {
+  uint64_t end = (uint64_t)off + len;
   unsigned i = managed_before((uint64_t)off + 1);
 
-  return i && (uint64_t)off + len <= (uint64_t)managed[i - 1].off + managed[i - 1].len;
+  while (i > 0 && managed[i - 1].max_end >= end) {
+    i--;
+    if ((!need_priv || managed[i].priv) && (uint64_t)managed[i].off + managed[i].len >= end)
+      return (int)i;
+  }
+  return -1;
+}
+
+static int in_managed(uint32_t off, uint32_t len) {
+  return managed_find(off, len, 0) >= 0;
 }
 
 static int in_private(uint32_t off, uint32_t len) {
-  unsigned i = managed_before((uint64_t)off + 1);
-
-  return i && managed[i - 1].priv && (uint64_t)off + len <= (uint64_t)managed[i - 1].off + managed[i - 1].len;
+  return managed_find(off, len, 1) >= 0;
 }
 
 static int overlaps_managed(uint32_t off, uint32_t len) {
   unsigned i = managed_before((uint64_t)off + (len ? len : 1));
 
-  return i && (uint64_t)managed[i - 1].off + managed[i - 1].len > off;
+  return i && managed[i - 1].max_end > off;
 }
 
 void pd_vk_managed(uint32_t off, uint32_t len, int on) {
+  int removed_priv = 0;
+
   pd_vk_lock();
   small_buffer_invalidate(off, len);
   if (on && nmanaged < MANAGED) {
@@ -3823,12 +3846,17 @@ void pd_vk_managed(uint32_t off, uint32_t len, int on) {
 
     memmove(&managed[i + 1], &managed[i], (nmanaged - i) * sizeof(managed[0]));
     managed[i].off = off, managed[i].len = len, managed[i].priv = on == 2, nmanaged++;
+    managed_recompute(i);
   } else if (!on) {
     unsigned i = managed_before(off);
 
+    while (i < nmanaged && managed[i].off == off && managed[i].len != len)
+      i++;
     if (i < nmanaged && managed[i].off == off && managed[i].len == len) {
+      removed_priv = managed[i].priv;
       memmove(&managed[i], &managed[i + 1], (nmanaged - i - 1) * sizeof(managed[0]));
       nmanaged--;
+      managed_recompute(i);
     }
   }
   for (unsigned i = 0; i < MAX_RESIDENT; i++) {
@@ -3838,6 +3866,8 @@ void pd_vk_managed(uint32_t off, uint32_t len, int on) {
     if (!r->live || r->kind != RES_BUF || r->off < off ||
         (uint64_t)r->off + r->size > (uint64_t)off + len)
       continue;
+    if (removed_priv && r->gpu_newer && !in_private(r->off, r->size))
+      res_set_gpu_newer(r, 0);
     managed_now = in_managed(r->off, r->size);
     if (r->managed == managed_now)
       continue;
@@ -4346,12 +4376,12 @@ static VkDeviceSize res_boff, res_brange;
 static int res_widen(uint32_t *off, uint32_t *size) {
   uint32_t woff = *off, wsize = *size;
   struct resident *r = 0;
-  unsigned i = managed_before((uint64_t)*off + 1);
+  int mi = managed_find(*off, *size, 0);
 
   if (!*size || (bisect() & 64))
     return 0;
-  if (in_managed(*off, *size)) {
-    woff = managed[i - 1].off, wsize = managed[i - 1].len;
+  if (mi >= 0) {
+    woff = managed[mi].off, wsize = managed[mi].len;
     if (wsize > RES_WIDE || (woff == *off && wsize == *size))
       return 0;
     r = res_lookup(woff, wsize, 0x627566ull, RES_BUF);

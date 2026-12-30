@@ -58,7 +58,7 @@ namespace IndiumPD {
 		// managed: 1 managed storage, 2 private, 0 shared
 		Buffer(std::shared_ptr<Device> device, size_t length, int managed = 0);
 		// a placed buffer: length bytes at arena offset off, inside memory that backing keeps
-		Buffer(std::shared_ptr<Device> device, size_t length, uint32_t off, std::shared_ptr<void> backing);
+		Buffer(std::shared_ptr<Device> device, size_t length, uint32_t off, std::shared_ptr<void> backing, int managed = 0);
 		~Buffer() override;
 		std::shared_ptr<Indium::Device> device() override;
 		size_t length() const override { return _length; }
