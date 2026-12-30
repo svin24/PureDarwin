@@ -1145,6 +1145,21 @@ int pdmtl_copy_texture(const struct PDTexRegion *src, const struct PDTexRegion *
 #endif
 }
 
+int pdmtl_copy_buffer(uint32_t src_off, uint32_t dst_off, uint32_t size) {
+  vis_write(src_off, size);
+  vis_write(dst_off, size);
+#ifdef AIRJITD_OPENGL
+  if (pd_gl_enabled())
+    return 0;
+#endif
+#ifdef AIRJITD_VULKAN
+  return pd_vk_copy_buffer(src_off, dst_off, size);
+#else
+  (void)src_off, (void)dst_off, (void)size;
+  return 0;
+#endif
+}
+
 void pdmtl_generate_mipmaps(const struct PDDrawTex *t, const struct PDTexLayout *l) {
   uint32_t span = l->sliceBytes ? l->sliceBytes * (l->slices ? l->slices : 1) : t->bpr * t->h * 2 * (l->slices ? l->slices : 1);
 

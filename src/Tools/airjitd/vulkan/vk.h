@@ -96,6 +96,8 @@ void pd_vk_finish(void);
 int pd_vk_clear(const struct PDDrawTex *t, const float *value, uint32_t stencil, int which);
 // w x h texels from one texture's level and slice to another's on the GPU, inside both, 0 when the caller has to copy
 int pd_vk_copy(const struct PDTexRegion *src, const struct PDTexRegion *dst, uint32_t w, uint32_t h);
+// size bytes between two non-overlapping buffer ranges on the GPU, 0 when the caller has to copy in memory
+int pd_vk_copy_buffer(uint32_t src_off, uint32_t dst_off, uint32_t size);
 
 // an image the caller owns stands in for any draw attachment at bridge offset off: drawn in place
 // (layout GENERAL before and after), never uploaded or read back. image 0 removes the binding

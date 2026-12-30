@@ -154,6 +154,8 @@ struct PDTexLayout;
 struct PDTexRegion;
 // a copy between two textures without leaving the GPU, 0 when the caller has to do it in memory
 int pdmtl_copy_texture(const struct PDTexRegion *src, const struct PDTexRegion *dst, uint32_t w, uint32_t h);
+// a copy between two buffers without leaving the GPU, 0 when the caller has to do it in memory
+int pdmtl_copy_buffer(uint32_t src_off, uint32_t dst_off, uint32_t size);
 void pdmtl_generate_mipmaps(const struct PDDrawTex *t, const struct PDTexLayout *l);
 
 #endif

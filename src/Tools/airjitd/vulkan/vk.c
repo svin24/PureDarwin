@@ -3775,16 +3775,17 @@ static void vk_finish_locked(void) {
   res_readback_buffers();
 }
 
-// the managed buffers' bridge ranges
-#define MANAGED 8192
+// the managed buffers' bridge ranges (sorted by offset; placement heaps may overlap)
+#define MANAGED 32768
 static struct {
   uint32_t off, len;
+  uint64_t max_end;
   // private storage: the CPU never reads it, the GPU's writes are not read back at finish
   int priv;
 } managed[MANAGED];
 static unsigned nmanaged;
 
-// the ranges are heap allocations, sorted by offset and never overlapping: the count of those starting before at
+// the count of entries starting before at
 static unsigned managed_before(uint64_t at) {
   unsigned lo = 0, hi = nmanaged;
 
@@ -3799,25 +3800,47 @@ static unsigned managed_before(uint64_t at) {
   return lo;
 }
 
-static int in_managed(uint32_t off, uint32_t len) {
+static void managed_recompute(unsigned from) {
+  uint64_t mx = from ? managed[from - 1].max_end : 0;
+
+  for (unsigned k = from; k < nmanaged; k++) {
+    uint64_t end = (uint64_t)managed[k].off + managed[k].len;
+
+    if (end > mx)
+      mx = end;
+    managed[k].max_end = mx;
+  }
+}
+
+static int managed_find(uint32_t off, uint32_t len, int need_priv) {
+  uint64_t end = (uint64_t)off + len;
   unsigned i = managed_before((uint64_t)off + 1);
 
-  return i && (uint64_t)off + len <= (uint64_t)managed[i - 1].off + managed[i - 1].len;
+  while (i > 0 && managed[i - 1].max_end >= end) {
+    i--;
+    if ((!need_priv || managed[i].priv) && (uint64_t)managed[i].off + managed[i].len >= end)
+      return (int)i;
+  }
+  return -1;
+}
+
+static int in_managed(uint32_t off, uint32_t len) {
+  return managed_find(off, len, 0) >= 0;
 }
 
 static int in_private(uint32_t off, uint32_t len) {
-  unsigned i = managed_before((uint64_t)off + 1);
-
-  return i && managed[i - 1].priv && (uint64_t)off + len <= (uint64_t)managed[i - 1].off + managed[i - 1].len;
+  return managed_find(off, len, 1) >= 0;
 }
 
 static int overlaps_managed(uint32_t off, uint32_t len) {
   unsigned i = managed_before((uint64_t)off + (len ? len : 1));
 
-  return i && (uint64_t)managed[i - 1].off + managed[i - 1].len > off;
+  return i && managed[i - 1].max_end > off;
 }
 
 void pd_vk_managed(uint32_t off, uint32_t len, int on) {
+  int removed_priv = 0;
+
   pd_vk_lock();
   small_buffer_invalidate(off, len);
   if (on && nmanaged < MANAGED) {
@@ -3825,12 +3848,17 @@ void pd_vk_managed(uint32_t off, uint32_t len, int on) {
 
     memmove(&managed[i + 1], &managed[i], (nmanaged - i) * sizeof(managed[0]));
     managed[i].off = off, managed[i].len = len, managed[i].priv = on == 2, nmanaged++;
+    managed_recompute(i);
   } else if (!on) {
     unsigned i = managed_before(off);
 
+    while (i < nmanaged && managed[i].off == off && managed[i].len != len)
+      i++;
     if (i < nmanaged && managed[i].off == off && managed[i].len == len) {
+      removed_priv = managed[i].priv;
       memmove(&managed[i], &managed[i + 1], (nmanaged - i - 1) * sizeof(managed[0]));
       nmanaged--;
+      managed_recompute(i);
     }
   }
   for (unsigned i = 0; i < MAX_RESIDENT; i++) {
@@ -3840,6 +3868,8 @@ void pd_vk_managed(uint32_t off, uint32_t len, int on) {
     if (!r->live || r->kind != RES_BUF || r->off < off ||
         (uint64_t)r->off + r->size > (uint64_t)off + len)
       continue;
+    if (removed_priv && r->gpu_newer && !in_private(r->off, r->size))
+      res_set_gpu_newer(r, 0);
     managed_now = in_managed(r->off, r->size);
     if (r->managed == managed_now)
       continue;
@@ -4348,12 +4378,12 @@ static VkDeviceSize res_boff, res_brange;
 static int res_widen(uint32_t *off, uint32_t *size) {
   uint32_t woff = *off, wsize = *size;
   struct resident *r = 0;
-  unsigned i = managed_before((uint64_t)*off + 1);
+  int mi = managed_find(*off, *size, 0);
 
   if (!*size || (bisect() & 64))
     return 0;
-  if (in_managed(*off, *size)) {
-    woff = managed[i - 1].off, wsize = managed[i - 1].len;
+  if (mi >= 0) {
+    woff = managed[mi].off, wsize = managed[mi].len;
     if (wsize > RES_WIDE || (woff == *off && wsize == *size))
       return 0;
     r = res_lookup(woff, wsize, 0x627566ull, RES_BUF);
@@ -4811,6 +4841,139 @@ int pd_vk_copy(const struct PDTexRegion *src, const struct PDTexRegion *dst, uin
 
   pd_vk_lock();
   rc = vk_copy_locked(src, dst, w, h);
+  pd_vk_unlock();
+  return rc;
+}
+
+static int vk_copy_buffer_locked(uint32_t src_off, uint32_t dst_off, uint32_t size) {
+  struct resident *dr = 0, *sr = 0;
+  uint64_t src_end = (uint64_t)src_off + size, dst_end = (uint64_t)dst_off + size;
+  int whole, dst_keep;
+
+  if (state != 1 || !resident_mode || !res_base || !size)
+    return 0;
+  if (src_end > res_bsize || dst_end > res_bsize)
+    return 0;
+  // overlapping copies stay on the CPU path (memmove)
+  if (src_off < dst_end && dst_off < src_end)
+    return 0;
+  if (external_by_off(dst_off))
+    return 0;
+
+  for (unsigned i = 0; i < MAX_RESIDENT; i++) {
+    struct resident *r = &residents[i];
+
+    if (!r->live || r->kind != RES_BUF || !r->b)
+      continue;
+    if (r->off <= dst_off && dst_end <= (uint64_t)r->off + r->size) {
+      if (!dr || r->gpu_newer)
+        dr = r;
+    }
+  }
+  if (!dr)
+    return 0;
+  whole = dr->off == dst_off && dr->size == size;
+  if (!whole && (dr->stale || dr->mdirty_count || (!dr->managed && !dr->gpu_newer)))
+    return 0;
+  for (unsigned i = 0; i < newer_count; i++) {
+    struct resident *s = &residents[newer_residents[i]];
+
+    if (s != dr && overlaps(s, dst_off, size))
+      return 0;
+  }
+  dst_keep = dr->gpu_newer || in_private(dr->off, dr->size);
+
+  if (_setjmp(job_fail)) {
+    dr->stale = 1;
+    return 0;
+  }
+
+  // GPU-to-GPU when the source is already up to date in a resident buffer
+  for (unsigned i = 0; i < MAX_RESIDENT; i++) {
+    struct resident *r = &residents[i];
+
+    if (!r->live || r->kind != RES_BUF || !r->b || r->stale)
+      continue;
+    if (r->off <= src_off && src_end <= (uint64_t)r->off + r->size &&
+        (r->gpu_newer || (r->managed && !r->mdirty_count))) {
+      if (!sr || r->gpu_newer)
+        sr = r;
+    }
+  }
+  if (sr && (sr->gpu_newer || dst_keep)) {
+    int conflict = 0;
+
+    for (unsigned i = 0; i < newer_count; i++) {
+      struct resident *s = &residents[newer_residents[i]];
+
+      if (s != sr && overlaps(s, src_off, size)) {
+        conflict = 1;
+        break;
+      }
+    }
+    if (!conflict) {
+      VkBufferCopy cp = { src_off - sr->off, dst_off - dr->off, size };
+      VkCommandBuffer cb = begin();
+
+      vkCmdCopyBuffer(cb, sr->b, dr->b, 1, &cp);
+      submit(cb);
+      if (whole && dr->mdirty && dr->mdirty_count) {
+        memset(dr->mdirty, 0, (dr->size + RES_CHUNK - 1) / RES_CHUNK);
+        dr->mdirty_count = 0;
+      }
+      sr->used = ++use_clock, dr->used = ++use_clock;
+      zero_end(dst_off, size, 0);
+      externals_written(dst_off, size);
+      small_buffer_invalidate(dst_off, size);
+      range_hash_invalidate(dst_off, size);
+      res_written(dr);
+      return 1;
+    }
+  }
+
+  // staged CPU-to-GPU upload directly into a private or already GPU-newer destination
+  if (!dst_keep)
+    return 0;
+  for (unsigned i = 0; i < newer_count; i++) {
+    if (overlaps(&residents[newer_residents[i]], src_off, size))
+      return 0;
+  }
+  zero_end(src_off, size, 1);
+  for (uint32_t at = 0; at < size; at += RES_STAGE) {
+    uint32_t len = size - at < RES_STAGE ? size - at : RES_STAGE;
+    struct buf st = new_buf(len, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    VkBufferCopy cp = { st.off, (dst_off - dr->off) + at, len };
+    VkCommandBuffer cb;
+
+    to_map(st.map, res_base + src_off + at, len);
+    cb = begin();
+    vkCmdCopyBuffer(cb, st.b, dr->b, 1, &cp);
+    submit(cb);
+    pd_vk_last.up_bytes += len;
+    if (at + len < size && upload_full()) {
+      pd_vk_flush(1);
+      if (mapped_bytes + hblock_bytes > map_budget)
+        trim_blocks(map_budget / 4);
+    }
+  }
+  if (whole && dr->mdirty && dr->mdirty_count) {
+    memset(dr->mdirty, 0, (dr->size + RES_CHUNK - 1) / RES_CHUNK);
+    dr->mdirty_count = 0;
+  }
+  dr->used = ++use_clock;
+  zero_end(dst_off, size, 0);
+  externals_written(dst_off, size);
+  small_buffer_invalidate(dst_off, size);
+  range_hash_invalidate(dst_off, size);
+  res_written(dr);
+  return 1;
+}
+
+int pd_vk_copy_buffer(uint32_t src_off, uint32_t dst_off, uint32_t size) {
+  int rc;
+
+  pd_vk_lock();
+  rc = vk_copy_buffer_locked(src_off, dst_off, size);
   pd_vk_unlock();
   return rc;
 }

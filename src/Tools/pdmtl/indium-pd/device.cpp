@@ -275,8 +275,11 @@ namespace IndiumPD {
 		pdmtl_modified(_off, (uint32_t)length);
 	}
 
-	Buffer::Buffer(std::shared_ptr<Device> device, size_t length, uint32_t off, std::shared_ptr<void> backing):
-		_device(device), _length(length), _off(off), _owned(false), _backing(std::move(backing)) {}
+	Buffer::Buffer(std::shared_ptr<Device> device, size_t length, uint32_t off, std::shared_ptr<void> backing, int managed):
+		_device(device), _length(length), _off(off), _owned(false), _managed(managed), _backing(std::move(backing)) {
+		if (_managed)
+			pdmtl_managed(_off, (uint32_t)_length, _managed);
+	}
 
 	Buffer::~Buffer() {
 		if (_managed)
@@ -942,10 +945,10 @@ namespace IndiumPD {
 	}
 
 	std::shared_ptr<Indium::Buffer> newPlacedBuffer(std::shared_ptr<Indium::Device> device, std::shared_ptr<void> range, size_t offset,
-	                                                size_t length) {
+	                                                size_t length, int managed) {
 		auto r = std::static_pointer_cast<ArenaRange>(range);
 
-		return std::make_shared<Buffer>(std::dynamic_pointer_cast<Device>(device), length, r->off + (uint32_t)offset, range);
+		return std::make_shared<Buffer>(std::dynamic_pointer_cast<Device>(device), length, r->off + (uint32_t)offset, range, managed);
 	}
 
 	std::shared_ptr<Indium::Texture> newPlacedTexture(std::shared_ptr<Indium::Device> device, std::shared_ptr<void> range, size_t offset,
