@@ -2469,7 +2469,7 @@ struct resident {
   uint64_t scan_epoch;
   uint32_t off, size;
   uint64_t key, hash, used;
-  int kind, live, stale, gpu_newer, watched;
+  int kind, live, stale, gpu_newer, watched, cpu_dirty;
   unsigned newer_pos;
   VkBuffer b;
   VkDeviceMemory mem;
@@ -3910,7 +3910,7 @@ static void vk_dirty_locked(uint32_t off, uint32_t len) {
   externals_written(off, len);
   for (unsigned i = 0; i < MAX_RESIDENT; i++) {
     if (overlaps(&residents[i], off, len))
-      residents[i].stale = 1, res_set_gpu_newer(&residents[i], 0);
+      residents[i].stale = 1, residents[i].cpu_dirty = 1, res_set_gpu_newer(&residents[i], 0);
   }
 }
 
@@ -4614,7 +4614,7 @@ static struct img *res_image(uint8_t *base, uint32_t bsize, const struct PDDrawT
   } else if (r->stale) {
     img_upload(&r->im, base);
   }
-  r->stale = 0, r->im.t = *t;
+  r->stale = 0, r->cpu_dirty = 0, r->im.t = *t;
   if (out)
     *out = r;
   return &r->im;
@@ -4683,7 +4683,8 @@ static int vk_clear_locked(const struct PDDrawTex *t, const float *value, uint32
   }
   for (unsigned i = 0; i < MAX_RESIDENT; i++) {
     struct resident *s = &residents[i];
-    if (s->live && s->kind != RES_BUF && s->off == t->off && s->im.t.w == t->w && s->im.t.h == t->h && s->im.t.fmt == t->fmt)
+    if (s->live && s->kind != RES_BUF && s->off == t->off && s->im.t.w == t->w && s->im.t.h == t->h && s->im.t.fmt == t->fmt &&
+        (!r || !(s->im.l.flags & PD_TEXLAYOUT_SET)))
       r = s;
   }
   // the first use of an attachment is often its clear
@@ -6850,6 +6851,66 @@ static struct pipe *draw_pipe(struct PDDrawRequest *q, const struct PDDrawExt *x
   return pp;
 }
 
+// gather single-level GPU-newer resident images into a mipmapped/layered resident image on the GPU
+static int try_gather_mips(struct resident *dr, const struct PDDrawTex *t, const struct PDTexLayout *l, uint32_t span) {
+  struct {
+    struct resident *s;
+    uint32_t lv, sl;
+  } srcs[64];
+  unsigned nsrcs = 0, levels, slices;
+  VkCommandBuffer cb;
+
+  if (!dr || !dr->live || dr->kind != RES_IMG || !dr->im.i || dr->cpu_dirty || dr->gpu_newer || !l || l->type == 7)
+    return 0;
+  levels = l->levels ? l->levels : 1;
+  slices = l->slices ? l->slices : 1;
+  if (levels > PD_TEX_LEVELS)
+    return 0;
+
+  for (unsigned k = 0; k < newer_count; k++) {
+    struct resident *s = &residents[newer_residents[k]];
+    int found = 0;
+
+    if (!s->gpu_newer || !overlaps(s, t->off, span))
+      continue;
+    if (s == dr)
+      return 0;
+    if (s->kind != RES_IMG || !s->im.i || s->stale || (s->im.l.flags & PD_TEXLAYOUT_SET) || s->im.t.fmt != t->fmt)
+      return 0;
+    for (unsigned sl = 0; sl < slices && !found; sl++) {
+      for (unsigned lv = 0; lv < levels && !found; lv++) {
+        uint64_t off = (uint64_t)t->off + (uint64_t)sl * l->sliceBytes + (lv ? l->level[lv].off : 0);
+        uint32_t w = t->w >> lv ? t->w >> lv : 1;
+        uint32_t h = t->h >> lv ? t->h >> lv : 1;
+
+        if (s->off == off && s->im.t.w == w && s->im.t.h == h) {
+          if (nsrcs == 64)
+            return 0;
+          srcs[nsrcs].s = s, srcs[nsrcs].lv = lv, srcs[nsrcs].sl = sl, nsrcs++;
+          found = 1;
+        }
+      }
+    }
+    if (!found)
+      return 0;
+  }
+  if (!nsrcs)
+    return 0;
+  cb = begin();
+  for (unsigned i = 0; i < nsrcs; i++) {
+    VkImageCopy cp = { 0 };
+
+    cp.srcSubresource = (VkImageSubresourceLayers){ srcs[i].s->im.aspect, 0, 0, 1 };
+    cp.dstSubresource = (VkImageSubresourceLayers){ dr->im.aspect, srcs[i].lv, srcs[i].sl, 1 };
+    cp.extent = (VkExtent3D){ srcs[i].s->im.t.w, srcs[i].s->im.t.h, 1 };
+    vkCmdCopyImage(cb, srcs[i].s->im.i, VK_IMAGE_LAYOUT_GENERAL, dr->im.i, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+    srcs[i].s->used = ++use_clock;
+  }
+  submit(cb);
+  dr->stale = 0, dr->used = ++use_clock;
+  return 1;
+}
+
 // a texture the GPU wrote under another shape (a colour attachment, sampled with all its levels) comes back to the bridge before the job allocates anything,
 // since syncing from inside the binding would flush the batch and free the job's own buffers and views
 static void presync_textures(const struct PDDrawTex *texs, const struct PDTexLayout *layouts, unsigned n) {
@@ -6875,6 +6936,8 @@ static void presync_textures(const struct PDDrawTex *texs, const struct PDTexLay
     if (!exact)
       exact = res_lookup(t->off, (uint32_t)span, layout_key(t, l, 1), RES_IMG);
     if (exact && !exact->stale)
+      continue;
+    if (exact && exact->stale && l && try_gather_mips(exact, t, l, (uint32_t)span))
       continue;
     for (unsigned k = 0; k < newer_count; k++) {
       struct resident *s = &residents[newer_residents[k]];
