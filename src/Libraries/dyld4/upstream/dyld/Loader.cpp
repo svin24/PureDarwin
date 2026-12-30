@@ -2798,9 +2798,9 @@ void Loader::logSegmentsFromSharedCache(RuntimeState& state) const
     });
 }
 
-// FIXME:  This only handles weak-defs and does not look for non-weaks that override weak-defs
 void Loader::addWeakDefsToMap(RuntimeState& state, const std::span<const Loader*>& newLoaders)
 {
+    __block bool addedWeakDef = false;
     for (const Loader* ldr : newLoaders) {
         const MachOAnalyzer* ma = ldr->analyzer(state);
         if ( (ma->flags & MH_WEAK_DEFINES) == 0 )
@@ -2813,8 +2813,8 @@ void Loader::addWeakDefsToMap(RuntimeState& state, const std::span<const Loader*
         uint64_t    baseAddress = ((const Header*)ma)->preferredLoadAddress();
         ma->forEachGlobalSymbol(diag, ^(const char* symbolName, uint64_t n_value, uint8_t n_type, uint8_t n_sect, uint16_t n_desc, bool& stop) {
             if ( (n_desc & N_WEAK_DEF) != 0 ) {
-                // only add if not already in map
-                const auto& pos = state.weakDefMap->find(symbolName);
+                // only add if not already in map (or if previous target was unloaded)
+                auto pos = state.weakDefMap->find(symbolName);
                 if ( pos == state.weakDefMap->end() ) {
                     WeakDefMapValue mapEntry;
                     mapEntry.targetLoader        = ldr;
@@ -2822,9 +2822,49 @@ void Loader::addWeakDefsToMap(RuntimeState& state, const std::span<const Loader*
                     mapEntry.isCode              = false;  // unused
                     mapEntry.isWeakDef           = true;
                     state.weakDefMap->operator[](symbolName) = mapEntry;
+                    addedWeakDef = true;
+                }
+                else if ( pos->second.targetLoader == nullptr ) {
+                    pos->second.targetLoader        = ldr;
+                    pos->second.targetRuntimeOffset = n_value - baseAddress;
+                    pos->second.isCode              = false;  // unused
+                    pos->second.isWeakDef           = true;
+                    addedWeakDef = true;
                 }
             }
         });
+    }
+
+    // Non-weak exports override weak-defs (for example, a main executable's global operator new/delete).
+    auto applyNonWeakOverrides = ^(const Loader* ldr) {
+        const MachOAnalyzer* ma = ldr->analyzer(state);
+        if ( (ma->flags & MH_WEAK_DEFINES) == 0 )
+            return;
+        if ( ldr->hiddenFromFlat() || ldr->dylibInDyldCache )
+            return;
+
+        Diagnostics diag;
+        uint64_t    baseAddress = ((const Header*)ma)->preferredLoadAddress();
+        ma->forEachGlobalSymbol(diag, ^(const char* symbolName, uint64_t n_value, uint8_t n_type, uint8_t n_sect, uint16_t n_desc, bool& stop) {
+            if ( ((n_desc & N_WEAK_DEF) == 0) && ((n_type & N_PEXT) == 0) ) {
+                auto pos = state.weakDefMap->find(symbolName);
+                if ( (pos != state.weakDefMap->end()) && ((pos->second.targetLoader == nullptr) || pos->second.isWeakDef) ) {
+                    pos->second.targetLoader        = ldr;
+                    pos->second.targetRuntimeOffset = n_value - baseAddress;
+                    pos->second.isCode              = false;  // unused
+                    pos->second.isWeakDef           = false;
+                }
+            }
+        });
+    };
+
+    if ( addedWeakDef ) {
+        for (const Loader* ldr : state.loaded)
+            applyNonWeakOverrides(ldr);
+    }
+    else {
+        for (const Loader* ldr : newLoaders)
+            applyNonWeakOverrides(ldr);
     }
 }
 #endif // BUILDING_DYLD || BUILDING_UNIT_TESTS
@@ -2951,7 +2991,8 @@ Loader::ResolvedSymbol Loader::resolveSymbol(Diagnostics& diag, RuntimeState& st
             }
             if ( state.weakDefMap != nullptr ) {
                 const auto& pos = state.weakDefMap->find(symbolName);
-                if ( (pos != state.weakDefMap->end()) && (pos->second.targetLoader != nullptr) ) {
+                if ( (pos != state.weakDefMap->end()) && (pos->second.targetLoader != nullptr)
+                     && ((patcher == nullptr) || (state.config.dyldCache.addr == nullptr) || pos->second.targetLoader->dylibInDyldCache || pos->second.isWeakDef) ) {
                     //state.log("resolveSymbol(%s) found in map\n", symbolName);
                     result.targetLoader        = pos->second.targetLoader;
                     result.targetSymbolName    = symbolName;
